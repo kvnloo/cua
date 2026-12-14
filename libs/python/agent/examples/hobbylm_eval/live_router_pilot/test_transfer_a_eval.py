@@ -217,3 +217,19 @@ def test_layer3_settle_outcome_downgrades_unstable_state():
     out = TC.CuaExecutionOutcome(status="confirmed", settle_ms=40, settled_state_stable=False).normalized()
     assert out.status == "declined"
     assert out.reason == "state_unstable"
+
+
+@pytest.mark.parametrize(
+    "req,expected",
+    [
+        ("Disable dark mode, then bring up Reminders.", False),
+        ("Start Calendar and turn dark mode off.", False),
+        ("Turn off dark mode and open Notes.", False),
+        ("Bring up Reminders, then turn dark mode on.", True),
+    ],
+)
+def test_dark_off_checked_before_dark_on(req: str, expected: bool):
+    reqs = TC.extract_goal_requirements(req, {"volume": 50, "dark": not expected})
+    dark_reqs = [r for r in reqs if r.kind == "dark"]
+    assert len(dark_reqs) == 1
+    assert dark_reqs[0].value is expected

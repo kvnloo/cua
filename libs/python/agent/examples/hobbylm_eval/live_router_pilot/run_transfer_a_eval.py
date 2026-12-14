@@ -730,6 +730,7 @@ def main() -> None:
     ap.add_argument("--run-reconnect", action="store_true")
     ap.add_argument("--run-pilot50-ablation", action="store_true")
     ap.add_argument("--frontier-url", default="http://127.0.0.1:18749/t0/v1/chat/completions")
+    ap.add_argument("--min-interval-s", type=float, default=1.85)
     ap.add_argument("--out", default="/data/pilot_out")
     ap.add_argument("--gcs-out", default="")
     args = ap.parse_args()
@@ -749,7 +750,7 @@ def main() -> None:
     for req_cap in ("Calculator", "Notes", "Calendar", "Finder", "Music", "Reminders", "swaymsg", "pactl", "gsettings"):
         assert snap0["capabilities"].get(req_cap), f"Missing Sway capability: {req_cap}"
 
-    frontier = RSP.LiveFrontierClient(url=args.frontier_url, min_interval_s=0.45, max_attempts=12)
+    frontier = RSP.LiveFrontierClient(url=args.frontier_url, min_interval_s=args.min_interval_s, max_attempts=18)
     probe = frontier.complete(RSP.SYSTEM_V2, RSP.format_user("Take a screenshot.", backend.observe(snap0)))
     print(f"[frontier] live tunnel OK -> {probe['raw']!r} ({probe['seconds']}s, served={probe.get('served_model')})", flush=True)
 

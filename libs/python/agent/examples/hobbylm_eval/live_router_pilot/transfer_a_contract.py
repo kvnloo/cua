@@ -281,11 +281,11 @@ def extract_goal_requirements(
     low = req.lower()
     reqs: list[GoalRequirement] = []
 
-    # 1. Dark / light mode
-    if re.search(r"\b(dark\s+mode|dark\s+theme|switch\s+to\s+dark|turn\s+on\s+dark|enable\s+dark|easier\s+on\s+(?:my\s+)?eyes\s+at\s+night|night\s+appearance|night\s+mode)\b", low):
-        reqs.append(GoalRequirement("dark", True, "dark_mode=on"))
-    elif re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|disable\s+dark|bright\s+daytime\s+theme|day\s+mode)\b", low):
+    # 1. Dark / light mode — check OFF/disable/light FIRST so "disable dark mode" / "turn dark mode off" never matches dark_on!
+    if re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|turn\s+dark(?:\s+mode)?\s+off|disable\s+dark|bright\s+daytime\s+theme|day\s+mode)\b", low):
         reqs.append(GoalRequirement("dark", False, "dark_mode=off"))
+    elif re.search(r"\b(dark\s+mode|dark\s+theme|switch\s+to\s+dark|turn\s+on\s+dark|turn\s+dark(?:\s+mode)?\s+on|enable\s+dark|easier\s+on\s+(?:my\s+)?eyes\s+at\s+night|night\s+appearance|night\s+mode)\b", low):
+        reqs.append(GoalRequirement("dark", True, "dark_mode=on"))
 
     # 2. Mute audio
     if re.search(r"\b(mute|silence\s+(?:the\s+)?(?:audio|sound|speakers|volume)|shut\s+off\s+(?:the\s+)?(?:sound|audio)|cut\s+(?:the\s+)?(?:sound|audio))\b", low):
