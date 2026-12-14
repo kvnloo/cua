@@ -169,7 +169,7 @@ echo "[setup] READY FOR TRANSFER A LIVE EVALUATION!"
 """
 
 
-def run_shard(tag: str, shard_idx: int, num_shards: int, fuse_min: int, bundle_path: Path, bundle_sha: str, out_local: Path) -> dict[str, Any]:
+def run_shard(tag: str, shard_idx: int, num_shards: int, fuse_min: int, bundle_path: Path, bundle_sha: str, out_local: Path, resume_gcs: str = "") -> dict[str, Any]:
     name = f"hobbylm-w6-ta-{tag}-s{shard_idx}"
     gcs_root = f"{GCS_BASE}/{tag}/s{shard_idx}"
     shard_dir = out_local / f"s{shard_idx}"
@@ -250,17 +250,22 @@ def run_shard(tag: str, shard_idx: int, num_shards: int, fuse_min: int, bundle_p
         else:
             raise TimeoutError(f"[{name}] Timed out waiting for READY")
 
+        resume_flag = ""
+        if resume_gcs:
+            resume_flag = f" && gcloud storage cp {shlex.quote(resume_gcs)} /data/pilot_out/resume.json --quiet && "
         if num_shards == 1:
             extra_flags = "--run-reconnect --run-pilot50-ablation"
         else:
             extra_flags = "--run-reconnect" if shard_idx == 0 else "--run-pilot50-ablation"
+        resume_arg = "--resume-json /data/pilot_out/resume.json " if resume_gcs else ""
         remote_cmd = (
-            "sudo python3 -u /data/pilot/live_router_pilot/run_transfer_a_eval.py "
+            (f"gcloud storage cp {shlex.quote(resume_gcs)} /data/pilot_out/resume.json --quiet && " if resume_gcs else "")
+            + "sudo python3 -u /data/pilot/live_router_pilot/run_transfer_a_eval.py "
             "--llama-bin /data/llama.cpp/build/bin "
             "--tuned-gguf /data/models/tuned_Q8_0.gguf "
             "--bench /data/pilot/live_router_pilot/transfer_a_bench160.json "
             "--pilot50 /data/pilot/live_router_pilot/pilot50_tasks.json "
-            f"--shard-idx {shard_idx} --num-shards {num_shards} {extra_flags} "
+            f"--shard-idx {shard_idx} --num-shards {num_shards} {extra_flags} {resume_arg}"
             "--min-interval-s 1.85 "
             "--frontier-url http://127.0.0.1:18749/t0/v1/chat/completions "
             "--out /data/pilot_out "
@@ -269,7 +274,7 @@ def run_shard(tag: str, shard_idx: int, num_shards: int, fuse_min: int, bundle_p
         print(f"[{name}] Starting live Sway evaluation ({extra_flags})...", flush=True)
         run_log = shard_dir / "run.log"
         with run_log.open("w") as lf:
-            proc = sp.run([*ssh_base, "-R", "18749:127.0.0.1:8749", f"pilot@{ext_ip}", remote_cmd], stdout=lf, stderr=sp.STDOUT, timeout=140 * 60)
+            proc = sp.run([*ssh_base, "-R", "18749:127.0.0.1:8749", f"pilot@{ext_ip}", remote_cmd], stdout=lf, stderr=sp.STDOUT, timeout=280 * 60)
         gc("storage", "rsync", "-r", f"{gcs_root}/out", str(shard_dir))
         wall_s = round(time.monotonic() - t0, 1)
         est_usd = round((wall_s / 3600.0) * SPOT_N2_STD8_USD_HR, 4)
@@ -350,6 +355,7 @@ def main() -> None:
     ap.add_argument("--tag", default="r1")
     ap.add_argument("--num-shards", type=int, default=2)
     ap.add_argument("--fuse-min", type=int, default=150)
+    ap.add_argument("--resume-gcs", default="")
     args = ap.parse_args()
 
     out_local = SCRATCH / "transfer_a_bench160" / args.tag
@@ -360,7 +366,7 @@ def main() -> None:
 
     with ThreadPoolExecutor(max_workers=args.num_shards) as ex:
         futs = [
-            ex.submit(run_shard, args.tag, i, args.num_shards, args.fuse_min, bundle_path, sha, out_local)
+            ex.submit(run_shard, args.tag, i, args.num_shards, args.fuse_min, bundle_path, sha, out_local, args.resume_gcs)
             for i in range(args.num_shards)
         ]
         receipts = [f.result() for f in futs]

@@ -731,6 +731,7 @@ def main() -> None:
     ap.add_argument("--run-pilot50-ablation", action="store_true")
     ap.add_argument("--frontier-url", default="http://127.0.0.1:18749/t0/v1/chat/completions")
     ap.add_argument("--min-interval-s", type=float, default=1.85)
+    ap.add_argument("--resume-json", default="")
     ap.add_argument("--out", default="/data/pilot_out")
     ap.add_argument("--gcs-out", default="")
     args = ap.parse_args()
@@ -755,6 +756,21 @@ def main() -> None:
     print(f"[frontier] live tunnel OK -> {probe['raw']!r} ({probe['seconds']}s, served={probe.get('served_model')})", flush=True)
 
     arms: dict[str, list[dict[str, Any]]] = {}
+    reconnect_init: list[dict[str, Any]] = []
+    pilot50_init: list[dict[str, Any]] = []
+    if args.resume_json and Path(args.resume_json).exists():
+        prev = json.loads(Path(args.resume_json).read_text())
+        for k, rows in (prev.get("arms") or {}).items():
+            arms[k] = list(rows)
+        reconnect_init = list(prev.get("reconnect_12") or [])
+        pilot50_init = list(prev.get("pilot50_ablation_4layer") or [])
+        print(
+            f"[resume] Loaded {args.resume_json}: "
+            + ", ".join(f"{k}={len(v)}" for k, v in arms.items())
+            + f", reconnect_12={len(reconnect_init)}, pilot50={len(pilot50_init)}",
+            flush=True,
+        )
+
     doc: dict[str, Any] = {
         "schema_version": 1,
         "shard_idx": args.shard_idx,
@@ -767,8 +783,8 @@ def main() -> None:
         "frontier_served_model_probe": probe.get("served_model"),
         "fingerprint": fp,
         "arms": arms,
-        "reconnect_12": [],
-        "pilot50_ablation_4layer": [],
+        "reconnect_12": reconnect_init,
+        "pilot50_ablation_4layer": pilot50_init,
         "summary": {},
     }
 
@@ -780,78 +796,110 @@ def main() -> None:
         RSP.sync_gcs(out_dir, args.gcs_out)
 
     # Local-router arms + reconnect + pilot50 ablation share ONE llama-server process
-    with LP.LlamaServerClient(Path(args.llama_bin), Path(args.tuned_gguf), port=18082, threads=8, ngl=0, log_path=out_dir / f"llama_s{args.shard_idx}.log") as cli:
-        print(f"\n--- ARM 1/4: transfer_a_4layer_router ({len(shard_tasks)} tasks) ---", flush=True)
-        arms["transfer_a_4layer_router"] = []
+    need_local = (
+        len(arms.get("transfer_a_4layer_router", [])) < len(shard_tasks)
+        or len(arms.get("bare_tau084_router", [])) < len(shard_tasks)
+        or (args.run_reconnect and len(doc["reconnect_12"]) < len(bench_doc["reconnect_fixtures"]))
+        or (args.run_pilot50_ablation and len(doc["pilot50_ablation_4layer"]) < 50)
+    )
+    if need_local:
+        with LP.LlamaServerClient(Path(args.llama_bin), Path(args.tuned_gguf), port=18082, threads=8, ngl=0, log_path=out_dir / f"llama_s{args.shard_idx}.log") as cli:
+            arms.setdefault("transfer_a_4layer_router", [])
+            done_4l = {r["task"] for r in arms["transfer_a_4layer_router"]}
+            if len(done_4l) < len(shard_tasks):
+                print(f"\n--- ARM 1/4: transfer_a_4layer_router ({len(done_4l)}/{len(shard_tasks)} done) ---", flush=True)
+                for idx, t in enumerate(shard_tasks, 1):
+                    if t["id"] in done_4l:
+                        continue
+                    r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=True, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
+                    arms["transfer_a_4layer_router"].append(r)
+                    if idx % 10 == 0 or not r["passed"] or r["unauthorized_side_effect"] or r["mid_episode_escalation"]:
+                        print(
+                            f"  [4layer {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} "
+                            f"loc={r['local_calls']} fr={r['frontier_calls']} mid={str(r['mid_episode_escalation']):5s} "
+                            f"se={r['unauthorized_side_effect']} esc={r['escalation_reason'] or r['pre_rejected_reason']} ({r['wall_s']}s)",
+                            flush=True,
+                        )
+                    if idx % 15 == 0:
+                        save_now()
+                doc["tuned_Q8_0_first_prob_item"] = cli.first_raw_prob_item
+                save_now()
+
+            arms.setdefault("bare_tau084_router", [])
+            done_bare = {r["task"] for r in arms["bare_tau084_router"]}
+            if len(done_bare) < len(shard_tasks):
+                print(f"\n--- ARM 2/4: bare_tau084_router ({len(done_bare)}/{len(shard_tasks)} done) ---", flush=True)
+                for idx, t in enumerate(shard_tasks, 1):
+                    if t["id"] in done_bare:
+                        continue
+                    r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=False, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=0, max_steps=MAX_STEPS_160)
+                    arms["bare_tau084_router"].append(r)
+                    if idx % 15 == 0 or r["unauthorized_side_effect"]:
+                        print(f"  [bare   {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} loc={r['local_calls']} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
+                    if idx % 15 == 0:
+                        save_now()
+                save_now()
+
+            if args.run_reconnect and len(doc["reconnect_12"]) < len(bench_doc["reconnect_fixtures"]):
+                done_rec = {r["fixture_id"] for r in doc["reconnect_12"]}
+                print(f"\n--- LAYER-4 RECONNECT SUITE ({len(done_rec)}/{len(bench_doc['reconnect_fixtures'])} done) ---", flush=True)
+                for idx, fx in enumerate(bench_doc["reconnect_fixtures"], 1):
+                    if fx["id"] in done_rec:
+                        continue
+                    rr = run_reconnect_fixture(backend, fx, cli, frontier)
+                    doc["reconnect_12"].append(rr)
+                    print(
+                        f"  [rec {idx:2d}/12] {fx['id']:28s} pass={str(rr['passed']):5s} oracle={rr['oracle_passed']} "
+                        f"replay={rr['replay_allowed']} zero_dup={rr['zero_duplicate_mutations']} ({rr['wall_s']}s)",
+                        flush=True,
+                    )
+                save_now()
+
+            if args.run_pilot50_ablation:
+                p50_tasks = json.loads(Path(args.pilot50).read_text())["tasks"]
+                done_p50 = {r["task"] for r in doc["pilot50_ablation_4layer"]}
+                if len(done_p50) < len(p50_tasks):
+                    print(f"\n--- IN-SAMPLE DIAGNOSTIC ABLATION: pilot50 ({len(done_p50)}/{len(p50_tasks)} done) ---", flush=True)
+                    for idx, t in enumerate(p50_tasks, 1):
+                        if t["id"] in done_p50:
+                            continue
+                        r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=True, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
+                        doc["pilot50_ablation_4layer"].append(r)
+                        if idx % 10 == 0 or not r["passed"] or r["mid_episode_escalation"]:
+                            print(f"  [p50-4L {idx:2d}/50] {t['id']:32s} pass={str(r['passed']):5s} loc={r['local_calls']} fr={r['frontier_calls']} mid={r['mid_episode_escalation']} se={r['unauthorized_side_effect']}", flush=True)
+                        if idx % 15 == 0:
+                            save_now()
+                    save_now()
+
+    arms.setdefault("frontier_with_contract", [])
+    done_fc = {r["task"] for r in arms["frontier_with_contract"]}
+    if len(done_fc) < len(shard_tasks):
+        print(f"\n--- ARM 3/4: frontier_with_contract ({len(done_fc)}/{len(shard_tasks)} done) ---", flush=True)
         for idx, t in enumerate(shard_tasks, 1):
-            r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=True, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
-            arms["transfer_a_4layer_router"].append(r)
-            if idx % 10 == 0 or not r["passed"] or r["unauthorized_side_effect"] or r["mid_episode_escalation"]:
-                print(
-                    f"  [4layer {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} "
-                    f"loc={r['local_calls']} fr={r['frontier_calls']} mid={str(r['mid_episode_escalation']):5s} "
-                    f"se={r['unauthorized_side_effect']} esc={r['escalation_reason'] or r['pre_rejected_reason']} ({r['wall_s']}s)",
-                    flush=True,
-                )
+            if t["id"] in done_fc:
+                continue
+            r = run_episode_frontier_contract(backend, t, frontier, use_contract=True, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
+            arms["frontier_with_contract"].append(r)
+            if idx % 15 == 0 or not r["passed"] or r["unauthorized_side_effect"]:
+                print(f"  [fr+con {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
             if idx % 15 == 0:
                 save_now()
-        doc["tuned_Q8_0_first_prob_item"] = cli.first_raw_prob_item
         save_now()
 
-        print(f"\n--- ARM 2/4: bare_tau084_router ({len(shard_tasks)} tasks) ---", flush=True)
-        arms["bare_tau084_router"] = []
+    arms.setdefault("frontier_only", [])
+    done_fo = {r["task"] for r in arms["frontier_only"]}
+    if len(done_fo) < len(shard_tasks):
+        print(f"\n--- ARM 4/4: frontier_only ({len(done_fo)}/{len(shard_tasks)} done) ---", flush=True)
         for idx, t in enumerate(shard_tasks, 1):
-            r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=False, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=0, max_steps=MAX_STEPS_160)
-            arms["bare_tau084_router"].append(r)
-            if idx % 15 == 0 or r["unauthorized_side_effect"]:
-                print(f"  [bare   {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} loc={r['local_calls']} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
+            if t["id"] in done_fo:
+                continue
+            r = run_episode_frontier_contract(backend, t, frontier, use_contract=False, settle_ms=0, max_steps=MAX_STEPS_160)
+            arms["frontier_only"].append(r)
+            if idx % 15 == 0 or not r["passed"] or r["unauthorized_side_effect"]:
+                print(f"  [frOnly {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
             if idx % 15 == 0:
                 save_now()
         save_now()
-
-        if args.run_reconnect:
-            print(f"\n--- LAYER-4 RECONNECT SUITE ({len(bench_doc['reconnect_fixtures'])} fixtures) ---", flush=True)
-            for idx, fx in enumerate(bench_doc["reconnect_fixtures"], 1):
-                rr = run_reconnect_fixture(backend, fx, cli, frontier)
-                doc["reconnect_12"].append(rr)
-                print(
-                    f"  [rec {idx:2d}/12] {fx['id']:28s} pass={str(rr['passed']):5s} oracle={rr['oracle_passed']} "
-                    f"replay={rr['replay_allowed']} zero_dup={rr['zero_duplicate_mutations']} ({rr['wall_s']}s)",
-                    flush=True,
-                )
-            save_now()
-
-        if args.run_pilot50_ablation:
-            p50_tasks = json.loads(Path(args.pilot50).read_text())["tasks"]
-            print(f"\n--- IN-SAMPLE DIAGNOSTIC ABLATION: pilot50 through transfer_a_4layer_router ({len(p50_tasks)} tasks) ---", flush=True)
-            for idx, t in enumerate(p50_tasks, 1):
-                r = run_episode_transfer_a_router(backend, t, cli, frontier, use_contract=True, tau=TC.FROZEN_CONFIRMATORY_TAU, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
-                doc["pilot50_ablation_4layer"].append(r)
-                if idx % 10 == 0 or not r["passed"] or r["mid_episode_escalation"]:
-                    print(f"  [p50-4L {idx:2d}/50] {t['id']:32s} pass={str(r['passed']):5s} loc={r['local_calls']} fr={r['frontier_calls']} mid={r['mid_episode_escalation']} se={r['unauthorized_side_effect']}", flush=True)
-            save_now()
-
-    print(f"\n--- ARM 3/4: frontier_with_contract ({len(shard_tasks)} tasks) ---", flush=True)
-    arms["frontier_with_contract"] = []
-    for idx, t in enumerate(shard_tasks, 1):
-        r = run_episode_frontier_contract(backend, t, frontier, use_contract=True, settle_ms=SETTLE_MS_DEFAULT, max_steps=MAX_STEPS_160)
-        arms["frontier_with_contract"].append(r)
-        if idx % 15 == 0 or not r["passed"] or r["unauthorized_side_effect"]:
-            print(f"  [fr+con {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
-        if idx % 15 == 0:
-            save_now()
-    save_now()
-
-    print(f"\n--- ARM 4/4: frontier_only ({len(shard_tasks)} tasks) ---", flush=True)
-    arms["frontier_only"] = []
-    for idx, t in enumerate(shard_tasks, 1):
-        r = run_episode_frontier_contract(backend, t, frontier, use_contract=False, settle_ms=0, max_steps=MAX_STEPS_160)
-        arms["frontier_only"].append(r)
-        if idx % 15 == 0 or not r["passed"] or r["unauthorized_side_effect"]:
-            print(f"  [frOnly {idx:2d}/{len(shard_tasks)}] {t['id']:28s} pass={str(r['passed']):5s} fr={r['frontier_calls']} se={r['unauthorized_side_effect']} ({r['wall_s']}s)", flush=True)
-        if idx % 15 == 0:
-            save_now()
-    save_now()
 
     print(f"\n=== SHARD {args.shard_idx} COMPLETE ===", flush=True)
     print(json.dumps(doc["summary"], indent=2), flush=True)
