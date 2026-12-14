@@ -315,6 +315,7 @@ class LiveFrontierClient:
                     "output_tokens": int(u.get("completion_tokens") or 0),
                     "served_model": r.get("model"),
                     "route_used": route,
+                    "http_retries": attempt,
                 }
             except urllib.error.HTTPError as e:
                 err_txt = e.read()[:300]
