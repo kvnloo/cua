@@ -25,6 +25,9 @@ ms() { date +%s%3N; }
 stamp() { printf '{"eval_id":"%s","stage":"%s","t_ms":%d,"utc":"%s"%s}\n' "$EID" "$1" "$(ms)" "$(date -u +%FT%TZ)" "${2:-}" >> $E/stages.jsonl; }
 final() { printf '{"eval_id":"%s","name":"%s","tag":"%s","repeat":%d,"load_burners":%d,"stage":"%s","verdict":"%s","failed_gate":%s,"utc":"%s"}\n' \
   "$EID" "$NAME" "$TAG" "$REP" "$LOADED" "$1" "$2" "$3" "$(date -u +%FT%TZ)" > $E/final.json; stamp done; cat $E/final.json; exit 0; }
+# F8: run_blocks.py retries a session that died before its first trial row (receipt field "retry"); the
+# stamps record how many, so INFRA verdicts and silent re-runs are distinguishable in stages.jsonl.
+session_retries() { cat "$1"/blocks.jsonl 2>/dev/null | jq -s '[.[] | select(.retry)] | length' 2>/dev/null || echo 0; }
 stamp start ",\"screen_seed\":$SSEED,\"confirm_seed\":$CSEED,\"load_burners\":$LOADED"
 
 REQ=$(awk -v n="$NAME" '$1==n{print $2}' $D/submit.log)
@@ -41,10 +44,12 @@ LABEL=$(jq -r --arg n "$NAME" 'select(.name==$n) | .label' $D/g1/timing.jsonl | 
 CAND=$L/bin/cua-driver-$LABEL
 cp $D/g1/$NAME.rows.jsonl $E/g1.rows.jsonl
 stamp g1_ready
-G1OK=$(python3 -c "
-import json,sys; sys.path.insert(0,'$A'); from areval import gates
+# F7: required suites = the crates this candidate changed + their dependents (same rule as g1-all.sh)
+REQ_SUITES=$(git -C $REPO diff --name-only $CH ar/calib2/$NAME | python3 $A/areval/g1_scope.py --suites | paste -sd, -)
+G1OK=$(REQ_SUITES="$REQ_SUITES" python3 -c "
+import json,os,sys; sys.path.insert(0,'$A'); from areval import gates
 rows=[json.loads(x) for x in open('$E/g1.rows.jsonl') if x.strip()]
-print('1' if gates.g1(rows,['cua-driver-core --lib','platform-linux --lib'])['pass'] else '0')")
+print('1' if gates.g1(rows,os.environ['REQ_SUITES'].split(','))['pass'] else '0')")
 if [ "$G1OK" != 1 ] || [ ! -x "$CAND" ]; then final g1 REJECT '"G1"'; fi
 
 python3 $A/ar-eval prereg --request "$REQ" --eval-id $EID --champion-commit $CH \
@@ -56,7 +61,7 @@ python3 $A/runner/plan.py --eval-id $EID-scr --champion $CHAMP --candidate $CAND
 stamp screen_start
 python3 $RUNB --plan $E/screen-plan.json --out-dir $E/screen --wt $H --label $EID-scr > $E/screen-blocks.out 2>&1
 src=$?
-stamp screen_end ",\"rc\":$src"
+stamp screen_end ",\"rc\":$src,\"retries\":$(session_retries $E/screen)"
 if [ $src -ne 0 ]; then final screen INFRA null; fi
 python3 $D/tools/screen.py --harness $A --prereg $E/prereg.json --rows $E/screen/raw/*.jsonl --build-rows $E/g1.rows.jsonl \
   --g0 $E/g0.json --seed $SSEED --out $E/screen.json > /dev/null
@@ -71,7 +76,7 @@ REST=$(jq -r '[.sessions[] | select(all(.trials[]; .kind!="task" or .pair_id == 
 stamp confirm_task_start ",\"sessions\":\"$TASKS\""
 python3 $RUNB --plan $E/confirm-plan.json --out-dir $E/confirm --wt $H --label $EID-cnf --sessions $TASKS > $E/confirm-blocks.out 2>&1
 crc=$?
-stamp confirm_task_end ",\"rc\":$crc"
+stamp confirm_task_end ",\"rc\":$crc,\"retries\":$(session_retries $E/confirm)"
 if [ $crc -ne 0 ]; then final confirm INFRA null; fi
 cp -f $LEDGER $E/scratch-ledger.jsonl 2>/dev/null || : > $E/scratch-ledger.jsonl
 python3 $A/ar-eval evaluate --prereg $E/prereg.json --rows $E/confirm/raw/*.jsonl --build-rows $E/g1.rows.jsonl \
@@ -81,7 +86,7 @@ if [ "$FG" = G8 ] || [ "$FG" = GS ]; then
   stamp confirm_rest_start ",\"sessions\":\"$REST\""
   python3 $A/runner/run_blocks.py --plan $E/confirm-plan.json --out-dir $E/confirm --wt $H --label $EID-cnf --sessions $REST >> $E/confirm-blocks.out 2>&1
   rrc=$?
-  stamp confirm_rest_end ",\"rc\":$rrc"
+  stamp confirm_rest_end ",\"rc\":$rrc,\"retries\":$(session_retries $E/confirm)"
   if [ $rrc -ne 0 ]; then final confirm INFRA null; fi
 fi
 python3 $A/ar-eval evaluate --prereg $E/prereg.json --rows $E/confirm/raw/*.jsonl --build-rows $E/g1.rows.jsonl \

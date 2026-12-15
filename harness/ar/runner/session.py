@@ -119,6 +119,50 @@ def a11y_address() -> str:
     return match.group(1)
 
 
+FIXTURE_ATTEMPTS = 2   # one launch + one retry: the first launch can lose the race against AT-SPI registry start-up
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def start_fixture(cmd: list[str], env: dict, state_path: Path, read_state, log_path: Path, *,
+                  deadline_s: float = 15, attempts: int = FIXTURE_ATTEMPTS, poll: float = 0.05,
+                  settle_s: float = 1.0) -> subprocess.Popen:
+    """Launch the task fixture and wait for it to publish its state file (F8).
+
+    A launch that never publishes is terminated (it used to leak: the raise sat outside the cleanup
+    ``try/finally``) and the fixture is launched once more. After ``attempts`` launches the last failure
+    is raised, with no fixture process left behind. Returns the live, published fixture.
+    """
+    for attempt in range(1, attempts + 1):
+        state_path.unlink(missing_ok=True)
+        with open(log_path, "a") as log:
+            fixture = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.monotonic() + deadline_s
+        try:
+            while read_state(state_path)[0] is None:
+                if time.monotonic() > deadline or fixture.poll() is not None:
+                    raise RuntimeError("fixture did not publish its state file")
+                time.sleep(poll)
+        except RuntimeError:
+            _stop(fixture)
+            if attempt >= attempts:
+                raise
+            continue
+        except BaseException:
+            _stop(fixture)
+            raise
+        time.sleep(settle_s)
+        return fixture
+    raise RuntimeError("fixture did not publish its state file")  # attempts < 1
+
+
 async def main_async(args: argparse.Namespace) -> int:
     wt = Path(args.wt).resolve()
     sys.path.insert(0, str(wt / JEV_REL))
@@ -139,14 +183,8 @@ async def main_async(args: argparse.Namespace) -> int:
         state_path = state_dir / "gtk3-task-state.json"
         state_path.unlink(missing_ok=True)
         env = dict(os.environ, CUA_GTK3_TASK_STATE=str(state_path))
-        fixture = subprocess.Popen(["/usr/bin/python3", str(wt / FIXTURE_REL)], env=env,
-                                   stdout=open(work / "fixture.log", "w"), stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 15
-        while read_state(state_path)[0] is None:
-            if time.monotonic() > deadline or fixture.poll() is not None:
-                raise RuntimeError("fixture did not publish its state file")
-            time.sleep(0.05)
-        time.sleep(1.0)
+        fixture = start_fixture(["/usr/bin/python3", str(wt / FIXTURE_REL)], env, state_path, read_state,
+                                work / "fixture.log")
         ctx.update(state_path=state_path, fixture_pid=fixture.pid, a11y_address=a11y_address())
     server = None
     if BROWSER_KIND in kinds:

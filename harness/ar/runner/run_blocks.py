@@ -29,7 +29,23 @@ from pathlib import Path
 BLOCK_CAP_S = 600
 PAIRED_CAP = 48  # paired or soak trials per session
 EXTRA_CAP = 6    # 2 warm-ups + 4 controls
+MAX_ATTEMPTS = 2   # one run + at most one retry of a session that failed before any trial row (F8)
 LOCK_WAIT_S = 7200  # the shared quiet lane can be held by other tracks for a long time
+
+
+def has_trial_rows(raw: Path) -> bool:
+    """True when the session's raw file holds at least one trial row (it measured something)."""
+    try:
+        lines = raw.read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            if json.loads(line).get("schema") == "ar.trial.v1":
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def main() -> int:
@@ -68,20 +84,33 @@ def main() -> int:
                "CUA_SESSION_EXTRA_ENV=CUA_SESSION_ATSPI=1", str(lanes / "cua-x11-session.sh"), str(python),
                str(wt / "harness/ar/runner/session.py"), "--wt", str(wt), "--chunk", str(chunk_path),
                "--out", str(out / "raw" / f"s{k:03d}.jsonl"), "--work", str(out / "work" / f"s{k:03d}")]
-        started = time.time()
-        with open(out / "logs" / f"s{k:03d}.log", "w") as log:
-            proc = subprocess.Popen(cmd, cwd=out, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-            try:
-                rc = proc.wait(timeout=BLOCK_CAP_S + LOCK_WAIT_S)  # + time spent waiting for the lock
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGTERM)
-                rc = proc.wait()
-        receipt = {"session": k, "label": f"{label}-s{k:03d}", "rc": rc, "trials": len(chunk["trials"]),
-                   "wall_s": round(time.time() - started, 1),
-                   "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
-        with open(receipts, "a") as stream:
-            stream.write(json.dumps(receipt) + "\n")
-        print(json.dumps(receipt), flush=True)
+        raw_path = out / "raw" / f"s{k:03d}.jsonl"
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            started = time.time()
+            with open(out / "logs" / f"s{k:03d}.log", "w") as log:
+                proc = subprocess.Popen(cmd, cwd=out, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    rc = proc.wait(timeout=BLOCK_CAP_S + LOCK_WAIT_S)  # + time spent waiting for the lock
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    rc = proc.wait()
+            # F8: a session that died BEFORE its first trial row (fixture/session start-up) measured nothing,
+            # so it is safe to run it again once; one that produced trial rows is never replayed.
+            retry = rc != 0 and attempt < MAX_ATTEMPTS and not has_trial_rows(raw_path)
+            receipt = {"session": k, "label": f"{label}-s{k:03d}", "rc": rc, "trials": len(chunk["trials"]),
+                       "attempt": attempt, "wall_s": round(time.time() - started, 1),
+                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started))}
+            if retry:
+                receipt["retry"] = "no_trial_rows_before_failure"
+            with open(receipts, "a") as stream:
+                stream.write(json.dumps(receipt) + "\n")
+            print(json.dumps(receipt), flush=True)
+            if not retry:
+                break
+            # keep the failed attempt's evidence, but out of the *.jsonl set the evaluator reads
+            if raw_path.exists():
+                raw_path.rename(raw_path.with_name(f"s{k:03d}.attempt{attempt}.failed"))
+            (out / "logs" / f"s{k:03d}.log").rename(out / "logs" / f"s{k:03d}.attempt{attempt}.log")
         if rc != 0:
             return rc
     return 0

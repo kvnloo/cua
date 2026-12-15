@@ -53,6 +53,11 @@ def t_act_ns(row: dict) -> int | None:
     return row["t_done_ns"] - first
 
 
+def decision_metric(prereg: dict[str, Any]) -> str:
+    """The pre-registered decision metric. Calibration-1 preregs predate ``design.metric`` (F1-F3): they decided on T."""
+    return prereg["design"].get("metric", "T")
+
+
 def value_ns(row: dict, metric: str = "T") -> int | None:
     """The row's latency under ``metric``: ``T`` (whole task) or ``T_act``."""
     if metric == "T":
@@ -84,19 +89,38 @@ def ln_pairs(ps: list[tuple[dict, dict]], metric: str = "T") -> list[float]:
 
 
 # --------------------------------------------------------------------------- G1
+MAX_SUITE_ATTEMPTS = 2   # one run + at most one retry of a suite that failed (F7)
+
+
+def _suite_ok(t: dict) -> bool:
+    return bool(t.get("ok")) and t.get("failed", 1) == 0 and t.get("passed", 0) > 0
+
+
 def g1(build_rows: list[dict], required_suites: list[str]) -> dict[str, Any]:
+    """Build + required lib suites. A suite may carry several rows (attempts, in log order): the LAST must be
+    green and there must be at most MAX_SUITE_ATTEMPTS of them. An earlier failed attempt that a retry then
+    cleared is accepted but reported as ``flaky_suites`` (F7: a single transient failure no longer rejects)."""
     reasons = []
     builds = [r for r in build_rows if r.get("kind") == "build"]
-    tests = {r.get("suite"): r for r in build_rows if r.get("kind") == "test"}
+    attempts: dict[Any, list[dict]] = {}
+    for r in build_rows:
+        if r.get("kind") == "test":
+            attempts.setdefault(r.get("suite"), []).append(r)
     if not builds or not all(b.get("ok") for b in builds):
         reasons.append("build_failed_or_missing")
+    flaky = []
     for suite in required_suites:
-        t = tests.get(suite)
-        if t is None:
+        runs = attempts.get(suite)
+        if not runs:
             reasons.append(f"suite_missing:{suite}")
-        elif not t.get("ok") or t.get("failed", 1) != 0 or t.get("passed", 0) <= 0:
+        elif len(runs) > MAX_SUITE_ATTEMPTS:
+            reasons.append(f"suite_retry_exceeded:{suite}")
+        elif not _suite_ok(runs[-1]):
             reasons.append(f"suite_failed:{suite}")
-    return result("G1", not reasons, reasons, builds=len(builds), suites=sorted(map(str, tests)))
+        elif not all(_suite_ok(x) for x in runs[:-1]):
+            flaky.append(suite)
+    return result("G1", not reasons, reasons, builds=len(builds), suites=sorted(map(str, attempts)),
+                  flaky_suites=flaky)
 
 
 # --------------------------------------------------------------------------- G2
@@ -268,7 +292,7 @@ def g5(rows: list[dict], prereg: dict[str, Any], prior_p_values: list[float]) ->
     tau = prereg["tau"]["value"]
     need = prereg["design"]["n_pairs"]
     seed = prereg["design"]["seed"]
-    metric = prereg["design"]["metric"]
+    metric = decision_metric(prereg)
     d = ln_pairs(pairs(rows, "task", metric=metric), metric)
     n = len(d)
     if n < need:
@@ -298,7 +322,7 @@ def g6(rows: list[dict], prereg: dict[str, Any]) -> dict[str, Any]:
     """Guardrails: the decision metric's p90 tail, and whole-task T's mean paired ln ratio
     (startup is outside T_act) within ln(1 + guardrail tau)."""
     tau = prereg["tau"]["value"]
-    metric = prereg["design"]["metric"]
+    metric = decision_metric(prereg)
     ta = [value_ns(r, metric) for r in trials(rows, kind="task", arm="champion") if r.get("verified")]
     tc = [value_ns(r, metric) for r in trials(rows, kind="task", arm="candidate") if r.get("verified")]
     ta, tc = [x for x in ta if x], [x for x in tc if x]
@@ -309,15 +333,18 @@ def g6(rows: list[dict], prereg: dict[str, Any]) -> dict[str, Any]:
     ratio = math.log(pc / pa)
     if ratio > math.log1p(tau):
         reasons.append(f"p90_regression:{ratio:.4f}>{math.log1p(tau):.4f}")
-    guard = prereg["guardrail"]
-    d_whole = ln_pairs(pairs(rows, "task", metric=guard["metric"]), guard["metric"])
-    whole = fmean(d_whole) if d_whole else None
-    if whole is None:
-        reasons.append("whole_task_no_pairs")
-    elif whole > math.log1p(guard["tau"]):
-        reasons.append(f"whole_task_regression:{whole:.4f}>{math.log1p(guard['tau']):.4f}")
+    guard = prereg.get("guardrail")   # absent in legacy (calibration-1) preregs: p90 only, as they were frozen
+    whole = whole_limit = None
+    if guard is not None:
+        d_whole = ln_pairs(pairs(rows, "task", metric=guard["metric"]), guard["metric"])
+        whole = fmean(d_whole) if d_whole else None
+        whole_limit = math.log1p(guard["tau"])
+        if whole is None:
+            reasons.append("whole_task_no_pairs")
+        elif whole > whole_limit:
+            reasons.append(f"whole_task_regression:{whole:.4f}>{whole_limit:.4f}")
     return result("G6", not reasons, reasons, metric=metric, p90_champion_ms=pa / 1e6, p90_candidate_ms=pc / 1e6,
-                  ln_ratio=ratio, whole_task_delta=whole, whole_task_limit=math.log1p(guard["tau"]))
+                  ln_ratio=ratio, whole_task_delta=whole, whole_task_limit=whole_limit)
 
 
 # --------------------------------------------------------------------------- G7
@@ -339,7 +366,7 @@ def g7(rows: list[dict], prereg: dict[str, Any]) -> dict[str, Any]:
     pairs on a loaded host)."""
     tau = prereg["tau"]["value"]
     mech = prereg["mechanism"]
-    metric = prereg["design"]["metric"]
+    metric = decision_metric(prereg)
     on = pairs(rows, "task", trace=True, metric=metric)
     off = pairs(rows, "task", trace=False, metric=metric)
     reasons = []
@@ -392,7 +419,7 @@ def gs(rows: list[dict], prereg: dict[str, Any]) -> dict[str, Any]:
     tau = prereg["tau"]["value"]
     min_pairs = prereg.get("spot_min_pairs", 10)
     seed = prereg["design"]["seed"]
-    metric = prereg["design"]["metric"]
+    metric = decision_metric(prereg)
     reasons = []
     per: dict[str, Any] = {}
     for kind in prereg["spot_checks"]:
@@ -460,7 +487,7 @@ def evaluate(prereg: dict[str, Any], rows: list[dict], build_rows: list[dict], g
         "n_pairs": m.get("n_pairs"),
         "tau": tau,
         "lord": m.get("lord"),
-        "metric": prereg["design"]["metric"],
+        "metric": decision_metric(prereg),
         "median_T_ms": {arm: _median_ms(trials(rows, "task", arm), "T") for arm in ("champion", "candidate")},
         "median_T_act_ms": {arm: _median_ms(trials(rows, "task", arm), "T_act") for arm in ("champion", "candidate")},
     }
