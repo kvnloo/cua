@@ -60,6 +60,7 @@ Gate code: `transfer_a_v4_stats.evaluate_gates`, identical to `transfer_a_v3_sta
 - **Reachability exclusions** (calculator + other window, folder + app) shape the composition distribution; the excluded combinations are not measured here.
 - `bench60_v4` is scored once. A re-run is allowed only for infrastructure failure (preemption, gateway outage) and is disclosed with its cause. Rules are never edited after a `bench60_v4` result is seen; any post-hoc fix is reported as such and needs new data.
 - Every failure is reported with its trace, as a failure.
+- **Launcher infrastructure fix (pre-run, after the first lock commit, before any GCP action):** the gcloud filter `name~^(cua-|hobbylm-)` inherited from the v2/v3 launchers silently matches nothing (measured 2026-12-15: it returned 0 rows while `cua-s1-cf06b-1019` was RUNNING; the quoted form returns it). The v3 preflight VM count and post-teardown lane check were therefore vacuous. `launch_transfer_a_v4.py` now lists every instance and filters by name prefix in Python, refuses an empty project listing, caps ACTIVE VMs, and counts a lane VM in any status as remaining. No eval, gate or bench code changed.
 
 ## 6. Locked code SHA-256 (at commit)
 - `cascade_v4_policy.py`: `06f400ab2dbb389c32af45189d896b3f060740620fbcc6cbf3fe4146d13a1095`
@@ -72,7 +73,7 @@ Gate code: `transfer_a_v4_stats.evaluate_gates`, identical to `transfer_a_v3_sta
 - `transfer_a_v4_stats.py`: `41239e560ef7ab8a74e28d9729fad2e41afe06ab99bf47c65e236a63c6a97189`
 - `bench_reachability.py`: `55804e583c5ac81e3aa1f58130fd9284c3ce3413fd14b8eee105a773ba1a5a52`
 - `build_bench60_v4.py`: `2f3282ffd897c64b0d50b42ebba7f81a70a08c4b45fd4b3e2a3e3e37edb918e1`
-- `launch_transfer_a_v4.py`: `9228686a61069ea1ef09fcbbcf2676a803e0813321d03f14061f5955a1557a6a`
+- `launch_transfer_a_v4.py`: `23f7f7bc7fee5900cd40ac669fe6db4285ac8cea0471c0a6e8169aff4138615e`
 - `rescore_from_raw.py`: `53afc7064dc1b8bba2b2a98bb1a7f124978037116dff08ff3660c8749c1d8a35`
 - `test_transfer_a_v4.py`: `af8f508f1f28dcf82d6b7b6147f647e1c708b9bb0b73a94b1cba7938c766e65d`
 - `bench60_v4.json`: `c070021fe91c94096e21b463b51bf569ce112f975049e91607461e03b94d8c58`

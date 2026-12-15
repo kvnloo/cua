@@ -44,7 +44,9 @@ FUSE_MIN = 58
 BUDGET_USD = 0.50
 MAX_VMS = 1
 MAX_ACTIVE_VMS_TOTAL = 2
-VM_FILTER = "name~^(cua-|hobbylm-)"
+# CF-04c: the unquoted gcloud filter `name~^(cua-|hobbylm-)` (used through v3) silently matches NOTHING, which
+# made the v3 preflight count and post-teardown check vacuous. List every instance and filter by prefix here.
+VM_PREFIXES = ("cua-", "hobbylm-")
 LANE_PREFIX = "hobbylm-ta4-"
 OUT_LOCAL_BASE = Path("/Users/kvn/workspace/sandbox/cua_factory/transfer_a_v4")
 BUNDLE_FILES = (
@@ -71,10 +73,17 @@ def gs(*args: str, timeout: int = 120) -> sp.CompletedProcess[str]:
 
 
 def my_vms() -> list[str]:
-    r = gc("compute", "instances", "list", f"--filter={VM_FILTER}", "--format=value(name,zone,status)")
+    r = gc("compute", "instances", "list", "--format=value(name,zone,status)")
     if r.returncode != 0:
         raise RuntimeError(f"instances list failed: {r.stderr[-400:]}")
-    return [ln for ln in r.stdout.splitlines() if ln.strip()]
+    rows = [ln for ln in r.stdout.splitlines() if ln.strip()]
+    if not rows:
+        raise RuntimeError("instances list returned 0 rows for the whole project; refusing to trust it")
+    return [ln for ln in rows if ln.split()[0].startswith(VM_PREFIXES)]  # every status: a stopped VM still exists
+
+
+def active(vms: list[str]) -> list[str]:
+    return [v for v in vms if len(v.split()) < 3 or v.split()[2] not in ("TERMINATED", "STOPPED", "SUSPENDED")]
 
 
 def vm_info(name: str, zone: str) -> dict | None:
@@ -101,8 +110,8 @@ def preflight() -> dict[str, Any]:
     vms = my_vms()
     if lane_vms(vms):
         raise RuntimeError(f"refusing to launch: existing {LANE_PREFIX}* VMs: {lane_vms(vms)}")
-    if len(vms) + 1 > MAX_ACTIVE_VMS_TOTAL:
-        raise RuntimeError(f"refusing to launch: {len(vms)} active cua-/hobbylm- VMs, +1 would exceed {MAX_ACTIVE_VMS_TOTAL}: {vms}")
+    if len(active(vms)) + 1 > MAX_ACTIVE_VMS_TOTAL:
+        raise RuntimeError(f"refusing to launch: {len(active(vms))} active cua-/hobbylm- VMs, +1 would exceed {MAX_ACTIVE_VMS_TOTAL}: {vms}")
     gw = sp.run(["curl", "-sS", "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}", "http://127.0.0.1:8749/t0/v1/models"],
                 capture_output=True, text=True)
     if gw.stdout.strip() != "200":
@@ -110,7 +119,7 @@ def preflight() -> dict[str, Any]:
     free_gib = shutil.disk_usage("/").free / 2**30
     if free_gib < 15:
         raise RuntimeError(f"Studio disk free {free_gib:.1f} GiB < 15 GiB")
-    return {"existing_vms": vms, "existing_vm_count": len(vms), "gateway_http": 200, "studio_disk_free_gib": round(free_gib, 1), "t": time.time()}
+    return {"existing_vms": vms, "existing_vm_count": len(vms), "existing_active_vm_count": len(active(vms)), "gateway_http": 200, "studio_disk_free_gib": round(free_gib, 1), "t": time.time()}
 
 
 def build_bundle(tar_path: Path) -> str:
