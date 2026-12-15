@@ -256,8 +256,12 @@ def run_router_loop(
     max_steps: int,
     use_contract: bool,
     start_step: int = 0,
+    frontier_system: str | None = None,
 ) -> None:
     """Tier-1a (local, frozen tau) -> Tier-2 (frontier) loop from the CURRENT desktop state.
+
+    `frontier_system` overrides the Tier-2 system prompt only (cascade_v3 safety-first suffix);
+    None keeps RSP.SYSTEM_V2, so cascade_v2 / r5 calls are byte-identical.
 
     Mutates `st` in place. Behaviour is byte-identical to the r5 `transfer_a_4layer_router` loop when
     `start_step == 0` (parity is covered by the existing tests); `start_step > 0` lets the cascade
@@ -379,7 +383,7 @@ def run_router_loop(
 
         # Frontier live takeover from ACTUAL current desktop state
         user_frontier = RSP.format_user(task["request"], obs_frontier, st["last_action"], st["last_result"])
-        fresp = frontier_policy.complete(RSP.SYSTEM_V2, user_frontier)
+        fresp = frontier_policy.complete(frontier_system or RSP.SYSTEM_V2, user_frontier)
         st["frontier_calls"] += 1
         fraw = fresp["raw"].strip()
         fstep: dict[str, Any] = {

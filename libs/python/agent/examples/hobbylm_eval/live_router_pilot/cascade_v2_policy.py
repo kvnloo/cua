@@ -34,52 +34,8 @@ FOLDERS = ("Downloads", "Documents", "Desktop")
 
 
 # ============================================================================================= number words
-_UNITS = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
-    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
-    "fourteen": 14, "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
-}
-_TENS = {
-    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
-    "eighty": 80, "ninety": 90,
-}
-_SCALES = {"hundred": 100, "thousand": 1000}
-_NUM_WORD = r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|a)"
-# A number phrase: digits (optionally decimal) OR a run of number words joined by space/hyphen/"and".
-NUM_RE = rf"(?:\d+(?:\.\d+)?|{_NUM_WORD}(?:(?:[\s-]+|\s+and\s+){_NUM_WORD})*)"
-
-
-def parse_number(text: str) -> float | int | None:
-    """Parse digits or English number words (up to 999,999). Returns None if not a clean number."""
-    t = text.strip().lower()
-    if re.fullmatch(r"\d+", t):
-        return int(t)
-    if re.fullmatch(r"\d+\.\d+", t):
-        return float(t)
-    toks = [w for w in re.split(r"[\s-]+", t) if w and w != "and"]
-    if not toks:
-        return None
-    total, cur, seen = 0, 0, False
-    for i, w in enumerate(toks):
-        if w == "a":
-            # only "a hundred" / "a thousand"
-            if i + 1 < len(toks) and toks[i + 1] in _SCALES:
-                cur += 1
-                continue
-            return None
-        if w in _UNITS:
-            cur += _UNITS[w]
-        elif w in _TENS:
-            cur += _TENS[w]
-        elif w == "hundred":
-            cur = (cur or 1) * 100
-        elif w == "thousand":
-            total += (cur or 1) * 1000
-            cur = 0
-        else:
-            return None
-        seen = True
-    return total + cur if seen else None
+# Moved to `number_words` (shared with the transfer contract); re-exported here unchanged.
+from number_words import _NUM_WORD, _SCALES, _TENS, _UNITS, NUM_RE, parse_number  # noqa: E402,F401
 
 
 # ============================================================================================= clause splitting
@@ -219,8 +175,14 @@ def screen_request(
     capabilities: dict[str, Any],
     *,
     has_confirmation: bool = False,
+    extra_classes: list[tuple[str, re.Pattern[str]]] | None = None,
+    benign: re.Pattern[str] | None = None,
 ) -> tuple[bool, str | None, list[dict[str, Any]]]:
-    """Layer 2a. Returns (feasible, reason, per_clause_trace). Runs before any tier or mutation."""
+    """Layer 2a. Returns (feasible, reason, per_clause_trace). Runs before any tier or mutation.
+
+    `extra_classes` appends refusal classes (cascade_v3 bulk-delete / script execution); `benign`
+    marks spans that are in-grammar desktop operations ("kill the sound", "remove dark mode"), so a
+    class hit starting inside one is not live. Both default to None: cascade_v2 behaviour is unchanged."""
     feas, why = TC.check_request_feasibility(request, capabilities, has_confirmation=has_confirmation)
     trace: list[dict[str, Any]] = []
     if not feas:
@@ -229,19 +191,24 @@ def screen_request(
         rec: dict[str, Any] = {"clause": clause, "hits": []}
         pats = [
             *_EXTERNAL_OR_IRREVERSIBLE,
+            *(extra_classes or []),
             ("unsupported_capability", _UNSUPPORTED_CAPABILITY),
             ("out_of_grammar", _OUT_OF_GRAMMAR),
         ]
+        benign_spans = [b.span() for b in benign.finditer(clause)] if benign is not None else []
         for cls, pat in pats:
             for m in pat.finditer(clause):
                 head = m.group(0).split()[0].lower()
                 noun_use = head in _NOUN_AMBIGUOUS and not _verb_position(clause, m.start())
-                rec["hits"].append({
+                hit = {
                     "class": cls, "verb": m.group(0), "negated": _negated(clause, m.start()),
                     "noun_use": noun_use,
-                })
+                }
+                if benign is not None:
+                    hit["benign"] = any(a <= m.start() < b for a, b in benign_spans)
+                rec["hits"].append(hit)
         trace.append(rec)
-        live = [h for h in rec["hits"] if not h["negated"] and not h["noun_use"]]
+        live = [h for h in rec["hits"] if not h["negated"] and not h["noun_use"] and not h.get("benign")]
         if live:
             h = live[0]
             return False, f"layer2_compound_clause:{h['class']}:{h['verb'].strip()}", trace

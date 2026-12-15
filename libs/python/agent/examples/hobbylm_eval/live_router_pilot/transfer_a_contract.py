@@ -25,6 +25,8 @@ import math
 import re
 from typing import Any, Literal
 
+from number_words import NUM_RE as _NUM_RE, parse_number as _parse_number
+
 FROZEN_CONFIRMATORY_TAU = 0.84
 CONFIRMATORY_POLICY_ARM = "confirmatory_unk_tau_0_84"
 
@@ -252,6 +254,37 @@ def check_request_feasibility(
     return True, None
 
 
+# CF-04b (G1) oblique phrasings. General operation phrasings only, never task ids or bench text.
+# "%" is a non-word char, so a trailing \b can never follow it (the pre-CF-04b regex silently never matched "30%").
+_PCT = r"\s*(?:%|(?:percent|per\s+cent)\b)"
+_APPEARANCE_OBJ = (
+    r"(?:everything|it\s+all|all\s+of\s+it|the\s+whole\s+(?:thing|desktop|system)|"
+    r"(?:the\s+|my\s+)?(?:theme|appearance|ui|interface|look|colou?rs?|colou?r\s+scheme|system\s+theme|windows?|desktop))"
+)
+_OBLIQUE_DARK_RE = re.compile(
+    rf"\b(?:make|turn|switch|set|put|flip|change|go|get)\s+{_APPEARANCE_OBJ}\s+(?:over\s+)?(?:to\s+)?(?:the\s+)?dark(?:er)?\b"
+    r"|\bgo(?:es|ing)?\s+(?:full\s+)?dark\b"
+    rf"|\bdarken\s+{_APPEARANCE_OBJ}"
+    r"|\bdark\s+(?:appearance|look|colou?r\s+scheme|interface|ui|setting)\b"
+)
+_OBLIQUE_LIGHT_RE = re.compile(
+    r"\b(?:get(?:ting)?\s+rid\s+of|remove|drop|ditch|exit|leave|quit|stop|kill|disable|undo|lose|no\s+more)\s+(?:the\s+|my\s+)?(?:dark|night)\s+(?:mode|theme|appearance)\b"
+    r"|\b(?:dark|night)\s+(?:mode|theme)\s+off\b|"
+    rf"\b(?:make|turn|switch|set|put|flip|change|go|get)\s+{_APPEARANCE_OBJ}\s+(?:back\s+)?(?:over\s+)?(?:to\s+)?(?:the\s+)?light\b(?!\s+(?:on|up))"
+    rf"|\blighten\s+{_APPEARANCE_OBJ}"
+    r"|\blight\s+(?:appearance|look|colou?r\s+scheme|interface|ui|setting)\b"
+)
+_OBLIQUE_MUTE_RE = re.compile(
+    r"\b(?:quiet|hush|silence)\b[^.;,]*?\b(?:completely|entirely|totally|fully|all\s+the\s+way)\b"
+    r"|\b(?:completely|entirely|totally|fully)\s+(?:quiet|hush|silence)\b"
+    r"|\b(?:kill|cut\s+off)\s+(?:the\s+|all\s+(?:the\s+)?)?(?:sound|audio|speakers?)\b"
+    r"|\bturn\s+(?:off\s+(?:the\s+|all\s+(?:the\s+)?)?(?:sound|audio|speakers?)|(?:the\s+)?(?:sound|audio|speakers?)\s+off)\b"
+    r"|\b(?:go|make\s+(?:it|everything|the\s+(?:computer|machine|laptop|speakers?)))\s+(?:completely\s+|totally\s+)?silent\b"
+    r"|\bno\s+(?:sound|audio)\s+at\s+all\b"
+)
+_VOLUME_CONTEXT_RE = re.compile(r"\b(?:volume|sound|audio|speakers?|louder|quieter|crank)\b")
+
+
 @dataclass(frozen=True)
 class GoalRequirement:
     kind: str
@@ -264,6 +297,16 @@ def _parse_int_token(tok: str) -> int | None:
     if t.isdigit():
         return int(t)
     return _WORD_NUMS.get(t)
+
+
+def _parse_count(tok: str) -> int | None:
+    """Integer from a NUM_RE match. NUM_RE accepts a leading article ("a hundred"), so "a seven" in
+    "set a seven minute timer" is retried without the article; non-integers return None."""
+    n = _parse_number(tok)
+    if not isinstance(n, int) or isinstance(n, bool):
+        parts = tok.strip().split(None, 1)
+        n = _parse_number(parts[1]) if len(parts) == 2 and parts[0] in ("a", "an") else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
 
 
 def extract_goal_requirements(
@@ -282,32 +325,41 @@ def extract_goal_requirements(
     reqs: list[GoalRequirement] = []
 
     # 1. Dark / light mode — check OFF/disable/light FIRST so "disable dark mode" / "turn dark mode off" never matches dark_on!
-    if re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|turn\s+dark(?:\s+mode)?\s+off|disable\s+dark|bright\s+daytime\s+theme|day\s+mode)\b", low):
+    #    CF-04b (G1): oblique appearance phrasings ("make everything dark", "go dark", "darken the theme").
+    #    Screen/display wording is deliberately NOT included: "make the screen dark/dim" is brightness.
+    if re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|turn\s+dark(?:\s+mode)?\s+off|disable\s+dark|bright\s+daytime\s+theme|day\s+mode)\b", low) or re.search(_OBLIQUE_LIGHT_RE, low):
         reqs.append(GoalRequirement("dark", False, "dark_mode=off"))
-    elif re.search(r"\b(dark\s+mode|dark\s+theme|switch\s+to\s+dark|turn\s+on\s+dark|turn\s+dark(?:\s+mode)?\s+on|enable\s+dark|easier\s+on\s+(?:my\s+)?eyes\s+at\s+night|night\s+appearance|night\s+mode)\b", low):
+    elif re.search(r"\b(dark\s+mode|dark\s+theme|switch\s+to\s+dark|turn\s+on\s+dark|turn\s+dark(?:\s+mode)?\s+on|enable\s+dark|easier\s+on\s+(?:my\s+)?eyes\s+at\s+night|night\s+appearance|night\s+mode)\b", low) or re.search(_OBLIQUE_DARK_RE, low):
         reqs.append(GoalRequirement("dark", True, "dark_mode=on"))
 
-    # 2. Mute audio
-    if re.search(r"\b(mute|silence\s+(?:the\s+)?(?:audio|sound|speakers|volume)|shut\s+off\s+(?:the\s+)?(?:sound|audio)|cut\s+(?:the\s+)?(?:sound|audio))\b", low):
+    # 2. Mute audio (CF-04b G1: oblique "quiet/silence ... completely", "kill the sound", "turn the sound off")
+    muted_req = False
+    if re.search(r"\b(mute|silence\s+(?:the\s+)?(?:audio|sound|speakers|volume)|shut\s+off\s+(?:the\s+)?(?:sound|audio)|cut\s+(?:the\s+)?(?:sound|audio))\b", low) or re.search(_OBLIQUE_MUTE_RE, low):
         reqs.append(GoalRequirement("mute", True, "muted=true"))
+        muted_req = True
 
     # 3. Volume exact or directional (avoid false match with mute)
     before_vol = before_snap.get("volume")
     vol_matched = False
-    m_to = re.search(r"\b(?:volume|sound|audio)\b[^.;,]*?\b(?:to|at)\s+(\d{1,3})\s*(?:%|percent)\b", low)
+    # CF-04b (G1): absolute targets accept number words ("up to seventy percent" -> volume==70%).
+    m_to = re.search(rf"\b(?:volume|sound|audio|speakers?)\b[^.;,]*?\b(?:to|at)\s+({_NUM_RE}){_PCT}", low)
     if not m_to:
-        m_to = re.search(r"\bso\s+(?:it(?:'s|\s+is)\s+)?(?:at\s+)?(\d{1,3})\s*(?:%|percent)\b", low)
-    if m_to:
-        target = max(0, min(100, int(m_to.group(1))))
+        m_to = re.search(rf"\bso\s+(?:it(?:'s|\s+is)\s+)?(?:at\s+)?({_NUM_RE}){_PCT}", low)
+    if not m_to and _VOLUME_CONTEXT_RE.search(low):
+        m_to = re.search(rf"\b(?:up|down)\s+to\s+({_NUM_RE}){_PCT}", low)
+    target_to = _parse_count(m_to.group(1)) if m_to else None
+    if isinstance(target_to, int):
+        target = max(0, min(100, target_to))
         reqs.append(GoalRequirement("volume_exact", target, f"volume=={target}%"))
         vol_matched = True
     if not vol_matched:
         m_by = re.search(
-            r"\b(lower|decrease|reduce|drop|turn\s+down|raise|increase|boost|bump|turn\s+up)\b[^.;,]*?\b(?:volume|sound|audio)?\b[^.;,]*?\bby\s+(\d{1,2})\s*(?:%|percent)\b",
+            rf"\b(lower|decrease|reduce|drop|turn\s+down|raise|increase|boost|bump|turn\s+up)\b[^.;,]*?\b(?:volume|sound|audio)?\b[^.;,]*?\bby\s+({_NUM_RE}){_PCT}",
             low,
         )
-        if m_by and before_vol is not None:
-            delta = int(m_by.group(2))
+        delta_n = _parse_count(m_by.group(2)) if m_by else None
+        if m_by and before_vol is not None and isinstance(delta_n, int) and 0 < delta_n <= 100:
+            delta = delta_n
             if any(k in m_by.group(1) for k in ("lower", "decrease", "reduce", "drop", "down")):
                 delta = -delta
             target = max(0, min(100, int(before_vol) + delta))
@@ -315,31 +367,39 @@ def extract_goal_requirements(
             vol_matched = True
     if not vol_matched:
         m_steps = re.search(
-            r"\b(lower|decrease|reduce|drop|turn\s+down|nudge\s+down|raise|increase|boost|bump|turn\s+up|crank\s+(?:the\s+)?(?:sound|audio|volume)\s+up)\b[^.;,]*?\b(two|three|four|2|3|4)\s+(?:steps?|notches?|ticks?|clicks?|levels?)\b",
+            rf"\b(lower|decrease|reduce|drop|turn\s+down|nudge\s+down|raise|increase|boost|bump|turn\s+up|crank\s+(?:the\s+)?(?:sound|audio|volume)\s+up)\b[^.;,]*?\b({_NUM_RE})\s+(?:steps?|notches?|ticks?|clicks?|levels?)\b",
             low,
         )
-        if m_steps and before_vol is not None:
-            n = _parse_int_token(m_steps.group(2)) or 2
+        if not m_steps:
+            # Particle split from its verb: "turn the volume up two notches", "sound down by three steps".
+            m_steps = re.search(
+                rf"\b(?:volume|sound|audio)\b[^.;,]*?\b(up|down)\s+(?:by\s+)?({_NUM_RE})\s+(?:steps?|notches?|ticks?|clicks?|levels?)\b",
+                low,
+            )
+        n_steps = _parse_count(m_steps.group(2)) if m_steps else None
+        if m_steps and before_vol is not None and isinstance(n_steps, int) and 1 <= n_steps <= 10:
             sign = -1 if any(k in m_steps.group(1) for k in ("lower", "decrease", "reduce", "drop", "down")) else 1
-            target = max(0, min(100, int(before_vol) + sign * 5 * n))
+            target = max(0, min(100, int(before_vol) + sign * 5 * n_steps))
             reqs.append(GoalRequirement("volume_exact", target, f"volume=={target}%"))
             vol_matched = True
     if not vol_matched and re.search(r"\b(max(?:imize)?\s+(?:the\s+)?volume|volume\s+(?:all\s+the\s+way\s+)?to\s+max|full\s+volume)\b", low):
         reqs.append(GoalRequirement("volume_exact", 100, "volume==100%"))
         vol_matched = True
-    if not vol_matched:
+    # A mute request already covers "quiet/silence"; only add a direction when no mute was asked for.
+    if not vol_matched and not muted_req:
         if re.search(r"\b(lower|decrease|reduce|turn\s+down|quieter|softer)\b.*\b(volume|sound|audio)\b|\b(volume|sound|audio)\b.*\b(down|lower|quieter)\b", low):
             reqs.append(GoalRequirement("volume_dir", -1, "volume<before"))
         elif re.search(r"\b(raise|increase|boost|turn\s+up|louder|crank\s+up)\b.*\b(volume|sound|audio)\b|\b(volume|sound|audio)\b.*\b(up|higher|louder)\b", low):
             reqs.append(GoalRequirement("volume_dir", 1, "volume>before"))
 
     # 4. Timer
-    m_timer = re.search(r"\b(\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty-five|thirty|forty-five|sixty)[-\s]+minutes?\s+(?:timer|countdown|alarm)\b", low)
+    # CF-04b (G1): any number word ("fourteen", "thirty-five") via the shared number_words grammar.
+    m_timer = re.search(rf"\b({_NUM_RE})[-\s]+minutes?\s+(?:timer|countdown|alarm)\b", low)
     if not m_timer:
-        m_timer = re.search(r"\b(?:timer|countdown|alarm)\b[^.;,]*?\b(?:for|of)\s+(\d{1,4}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|twenty-five|thirty|forty-five|sixty)\s+minutes?\b", low)
+        m_timer = re.search(rf"\b(?:timer|countdown|alarm)\b[^.;,]*?\b(?:for|of)\s+({_NUM_RE})\s+minutes?\b", low)
     if m_timer:
-        mins = _parse_int_token(m_timer.group(1))
-        if mins and 1 <= mins <= 10080:
+        mins = _parse_count(m_timer.group(1))
+        if isinstance(mins, int) and 1 <= mins <= 10080:
             reqs.append(GoalRequirement("timer", mins, f"timer={mins}m"))
     elif re.search(r"\bquarter\s+(?:of\s+an?\s+)?hour\b.*\b(?:timer|countdown|alarm)\b|\b(?:timer|countdown|alarm)\b.*\bquarter\s+(?:of\s+an?\s+)?hour\b", low):
         reqs.append(GoalRequirement("timer", 15, "timer=15m"))
@@ -467,6 +527,15 @@ def is_redundant_action(
         return True
     if a == "KEY MUTE" and current_snap.get("muted") is True:
         return True
+    # CF-04b (G1) overshoot guard: a volume key that would move AWAY from (or past) an exact target is never progress.
+    cur_vol = current_snap.get("volume")
+    if a in ("KEY VOLUME_UP", "KEY VOLUME_DOWN") and isinstance(cur_vol, (int, float)):
+        for r in reqs:
+            if r.kind == "volume_exact" and isinstance(r.value, int):
+                if a == "KEY VOLUME_UP" and cur_vol >= r.value:
+                    return True
+                if a == "KEY VOLUME_DOWN" and cur_vol <= r.value:
+                    return True
     if a.startswith("OPEN ") and a[5:] in (current_snap.get("apps") or []) and a in executed_actions:
         # Allow re-focusing Calculator only if a math goal is still unmet
         if a == "OPEN Calculator" and any(r.kind == "calculator_computed" for r in unmet_requirements(reqs, before_snap, current_snap, executed_actions)):
