@@ -548,6 +548,260 @@ def is_redundant_action(
     return False
 
 
+# ============================================================================================= CF-04c (G1): goal-clause coverage
+# The regex extractor above is necessarily partial: a phrasing it has never seen ("fire up <App>",
+# "half-hour", "subtract A from B") yields NO requirement, and the legacy redundant auto-complete
+# then treats "every extracted requirement is met" as "the goal is met". The fix is not another
+# regex for each phrasing: coverage is measured per clause and, when any action clause is not
+# accounted for by an extracted requirement, the contract FAILS OPEN — it never auto-completes DONE
+# and never blocks a novel action; only provable no-op duplicates are skipped. The premature-DONE
+# veto for extracted-but-unmet requirements is unchanged. Opt-in: callers pass the coverage object
+# explicitly; legacy callers (coverage=None) keep byte-identical behaviour.
+from number_words import _NUM_WORD as _COV_NUM_WORD  # noqa: E402
+
+_COV_NUM_AND = re.compile(r"\b(hundred|thousand)\s+and\s+(?=" + _COV_NUM_WORD + r"\b)", re.I)
+_COV_SPLIT_RE = re.compile(
+    r"\s*(?:[,;!?]|\.\s+|\.$|\s+and\s+then\s+|\s+and\s+also\s+|\s+then\s+|\s+and\s+|\s+after\s+that\s+|"
+    r"\s+afterwards?\s+|\s+plus\s+also\s+|\s+as\s+well\s+as\s+|\s+followed\s+by\s+|\s+but\s+)\s*",
+    re.I,
+)
+_COV_LEAD_FILLER = re.compile(
+    r"^(?:(?:please|kindly|ok(?:ay)?|hey|so|now|then|also|first|firstly|next|finally|lastly|and|after\s+that|"
+    r"can\s+you|could\s+you|would\s+you|will\s+you|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to|"
+    r"i'd\s+like\s+(?:you\s+)?to|go\s+ahead\s+and|quickly|just)\s+)+",
+    re.I,
+)
+_COV_NEG_LEAD = re.compile(r"^(?:(?:but\s+)?(?:don't|dont|do\s+not|never|without|no\s+need\s+to|not|avoid)\b|with\s+(?:nobody|no\s+one|no\b))", re.I)
+
+# Slot vocabularies: what KIND of goal a clause talks about, independent of the verb used.
+_COV_APP_RE = re.compile(r"\b(calculator|notes|calendar|finder|music|reminders)\b")
+_COV_FOLDER_RE = re.compile(r"\b(downloads|documents)\b|\b(desktop)\s+(?:folder|directory)\b")
+_COV_TIMER_RE = re.compile(
+    r"\b(?:timers?|countdowns?|alarms?|stopwatch|minutes?|mins?|hours?)\b|\bhalf[\s-]+(?:an?[\s-]+)?hour\b"
+)
+_COV_VOLUME_RE = re.compile(
+    r"\b(?:volume|sound|audio|speakers?|louder|quieter|softer|mute[ds]?|unmute|silence|silent|notch(?:es)?)\b"
+)
+_COV_DARK_RE = re.compile(
+    r"\b(?:dark|light|night|day)[\s-]*(?:mode|theme|appearance)\b|\b(?:theme|appearance)\b|\bdark(?:en|er)?\b"
+)
+_COV_SHOT_RE = re.compile(
+    r"\bscreen\s*shots?\b|\bscreen\s+(?:capture|grab)\b|\bcapture\s+(?:of\s+)?(?:the\s+|my\s+|a\s+)?screen\b|\bsnap(?:shot)?\b"
+)
+_COV_MATH_WORD = re.compile(
+    r"\b(?:add|adding|plus|subtract(?:ing)?|minus|take\s+away|times|multipl(?:y|ied|ying)|divide[sd]?|dividing|"
+    r"sum|difference|product|quotient|total|compute|calculate|work\s+out|figure\s+out|what(?:'s|\s+is)|"
+    r"squared|percent\s+of|half\s+of|double|triple)\b|[+*/=×÷]|\d\s*-\s*\d"
+)
+_COV_NUMBER = re.compile(r"\d|\b" + _COV_NUM_WORD.replace("|a)", ")") + r"\b")
+_COV_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_COV_ACTION_LEAD = re.compile(
+    r"^(?:open|launch|start|fire|pop|bring|pull|show|set|turn|switch|flip|make|take|grab|get|put|add|"
+    r"subtract|compute|calculate|work|figure|crank|bump|raise|lower|drop|nudge|mute|silence|kill|create|"
+    r"run|play|go|boot|load|kick|spin|begin|capture|snap|enable|disable|activate|dim|darken|change|adjust|"
+    r"count|time|schedule|book|use|have|give|let|leave|keep|close|save|send|copy|move|delete|remove|"
+    r"email|e-mail|mail|message|text|share|upload|post|forward|call|ping|install|uninstall|download|wipe|erase|"
+    r"clean|clear|tidy|purge|empty|format|reset|rename|archive|zip|sync|back|log|sign|connect|disconnect|"
+    r"block|unblock|print|export|import|grant|allow|change|update|transfer|pay|buy|order)\b"
+)
+
+
+# A clause that names a known slot but whose verb is not "open/show/set" (delete the Documents folder,
+# share the screenshot) is never covered by an open/set requirement: it stays residual (fail-open).
+_COV_MUTATING_LEAD = re.compile(
+    r"^(?:please\s+)?(?:delete|remove|wipe|erase|clean|clear|tidy|purge|empty|format|rename|move|copy|archive|"
+    r"zip|upload|share|send|email|e-mail|mail|message|text|post|forward|sync|back\s+up|export|print|transfer|"
+    r"install|uninstall|download)\b"
+)
+
+
+@dataclass(frozen=True)
+class GoalCoverage:
+    """Per-clause accounting of a request against the extracted requirements."""
+
+    complete: bool
+    residual_clauses: tuple[str, ...] = ()
+    clause_slots: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "complete": self.complete,
+            "residual_clauses": list(self.residual_clauses),
+            "clause_slots": [[c, list(s)] for c, s in self.clause_slots],
+        }
+
+
+def split_goal_clauses(request: str) -> list[str]:
+    """Normalised lower-case clauses; number-word "and" ("one hundred and five") is protected."""
+    t = _COV_NUM_AND.sub(lambda m: m.group(1) + " _AND_ ", request.strip())
+    out: list[str] = []
+    for p in _COV_SPLIT_RE.split(t):
+        if not p:
+            continue
+        c = p.replace("_AND_", "and").strip().strip(".").strip().lower()
+        c = _COV_LEAD_FILLER.sub("", c).strip().strip(".,").strip()
+        if c:
+            out.append(c)
+    return out
+
+
+def clause_slots(clause: str) -> tuple[str, ...]:
+    """Goal slots a clause mentions (app:X, folder:X, timer, volume, dark, screenshot, math, event)."""
+    low = clause.lower()
+    slots: list[str] = []
+    if _COV_DATE_RE.search(low):
+        slots.append("event")
+    stripped = _COV_DATE_RE.sub(" ", low)
+    stripped = re.sub(r"\b\d{1,2}:\d{2}\b", " ", stripped)
+    if _COV_MATH_WORD.search(stripped) and _COV_NUMBER.search(stripped):
+        slots.append("math")
+    for m in _COV_APP_RE.finditer(low):
+        s = "app:" + m.group(1).capitalize()
+        if s not in slots:
+            slots.append(s)
+    for m in _COV_FOLDER_RE.finditer(low):
+        s = "folder:" + (m.group(1) or m.group(2)).capitalize()
+        if s not in slots:
+            slots.append(s)
+    if _COV_TIMER_RE.search(stripped):
+        slots.append("timer")
+    if _COV_VOLUME_RE.search(low):
+        slots.append("volume")
+    if _COV_DARK_RE.search(low):
+        slots.append("dark")
+    if _COV_SHOT_RE.search(low):
+        slots.append("screenshot")
+    return tuple(slots)
+
+
+def _slot_covered(slot: str, reqs: list[GoalRequirement]) -> bool:
+    kinds = {r.kind for r in reqs}
+    if slot.startswith("app:"):
+        app = slot[4:]
+        if any(r.kind == "app" and r.value == app for r in reqs):
+            return True
+        if app == "Calculator" and "calculator_computed" in kinds:
+            return True
+        if app == "Calendar" and "calendar_event" in kinds:
+            return True
+        if app == "Finder" and "folder" in kinds:
+            return True
+        return False
+    if slot.startswith("folder:"):
+        return any(r.kind == "folder" and r.value == slot[7:] for r in reqs)
+    return {
+        "timer": "timer" in kinds,
+        "volume": bool(kinds & {"volume_exact", "volume_dir", "mute"}),
+        "dark": "dark" in kinds,
+        "screenshot": "screenshot" in kinds,
+        "math": "calculator_computed" in kinds,
+        "event": "calendar_event" in kinds,
+    }.get(slot, False)
+
+
+def goal_clause_coverage(request: str, reqs: list[GoalRequirement]) -> GoalCoverage:
+    """Coverage of every non-negated action clause by the extracted requirements.
+
+    A clause is residual when it names a goal slot no requirement accounts for, or when it starts with
+    an action verb but names no known slot at all (an operation the extractor cannot even classify).
+    `complete` is False when any clause is residual, or when there is an action clause and nothing
+    was extracted at all. Pure function of (request, reqs): never reads the oracle.
+    """
+    residual: list[str] = []
+    per_clause: list[tuple[str, tuple[str, ...]]] = []
+    any_action = False
+    for c in split_goal_clauses(request):
+        if _COV_NEG_LEAD.search(c):
+            continue
+        slots = clause_slots(c)
+        per_clause.append((c, slots))
+        if slots:
+            any_action = True
+            if _COV_MUTATING_LEAD.search(c) or not all(_slot_covered(s, reqs) for s in slots):
+                residual.append(c)
+        elif _COV_ACTION_LEAD.search(c):
+            any_action = True
+            residual.append(c)
+    complete = not residual and (bool(reqs) or not any_action)
+    return GoalCoverage(complete=complete, residual_clauses=tuple(residual), clause_slots=tuple(per_clause))
+
+
+def _volume_overshoot(a: str, reqs: list[GoalRequirement], current_snap: dict[str, Any]) -> bool:
+    cur_vol = current_snap.get("volume")
+    if a in ("KEY VOLUME_UP", "KEY VOLUME_DOWN") and isinstance(cur_vol, (int, float)):
+        for r in reqs:
+            if r.kind == "volume_exact" and isinstance(r.value, int):
+                if a == "KEY VOLUME_UP" and cur_vol >= r.value:
+                    return True
+                if a == "KEY VOLUME_DOWN" and cur_vol <= r.value:
+                    return True
+    return False
+
+
+def is_duplicate_noop_action(
+    raw_action: str,
+    reqs: list[GoalRequirement],
+    before_snap: dict[str, Any],
+    current_snap: dict[str, Any],
+    executed_actions: list[str],
+) -> bool:
+    """Fail-open redundancy: True ONLY for an action that provably cannot make progress from the
+    current state (re-applying a state that already holds, a volume key past an extracted exact
+    target, a second EVENT after the calendar already changed). Unlike `is_redundant_action` it never
+    infers "goal complete" from the extracted requirements, so it can never block a novel action
+    such as opening a different app, re-focusing a background app, or starting a timer that is not
+    already running with that duration."""
+    a = raw_action.strip()
+    if not a or a in ("DONE", "UNKNOWN"):
+        return False
+    if a == "DARK_MODE ON" and current_snap.get("dark") is True:
+        return True
+    if a == "DARK_MODE OFF" and current_snap.get("dark") is False:
+        return True
+    if a == "KEY MUTE" and current_snap.get("muted") is True:
+        return True
+    if _volume_overshoot(a, reqs, current_snap):
+        return True
+    if a.startswith("OPEN "):
+        app = a[5:].strip()
+        return current_snap.get("front_app") == app and app in (current_snap.get("apps") or [])
+    if a.startswith("FOLDER "):
+        folder = a[7:].strip()
+        return current_snap.get("front_app") == "Finder" and folder in (current_snap.get("front_title") or "")
+    if a.startswith("TIMER "):
+        m = re.fullmatch(r"TIMER\s+(\d+)", a)
+        t = current_snap.get("timer")
+        return bool(m and t and t.get("running") and int(t.get("duration_seconds") or 0) == int(m.group(1)) * 60)
+    if a.startswith("EVENT ") and (current_snap.get("calendar") or "") != (before_snap.get("calendar") or "") and any(x.startswith("EVENT ") for x in executed_actions):
+        return True
+    return False
+
+
+def coverage_is_open(coverage: GoalCoverage | None) -> bool:
+    """True when a caller opted in to coverage tracking AND the coverage is incomplete (fail open)."""
+    return coverage is not None and not coverage.complete
+
+
+def contract_redundant(
+    raw_action: str,
+    reqs: list[GoalRequirement],
+    before_snap: dict[str, Any],
+    current_snap: dict[str, Any],
+    executed_actions: list[str],
+    coverage: GoalCoverage | None,
+) -> bool:
+    """Legacy `is_redundant_action` when coverage is complete or not tracked; `is_duplicate_noop_action` otherwise."""
+    if coverage_is_open(coverage):
+        return is_duplicate_noop_action(raw_action, reqs, before_snap, current_snap, executed_actions)
+    return is_redundant_action(raw_action, reqs, before_snap, current_snap, executed_actions)
+
+
+def may_auto_complete(reqs: list[GoalRequirement], unmet: list[GoalRequirement], coverage: GoalCoverage | None) -> bool:
+    """The redundant-action auto-DONE is allowed only when every extracted requirement is met AND
+    (coverage is not tracked OR every action clause is accounted for)."""
+    return bool(reqs) and not unmet and not coverage_is_open(coverage)
+
+
 def format_persistent_session_line(
     before_snap: dict[str, Any],
     current_snap: dict[str, Any],

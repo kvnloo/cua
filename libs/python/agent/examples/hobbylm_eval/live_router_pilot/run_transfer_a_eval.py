@@ -87,8 +87,13 @@ def run_episode_frontier_contract(
     use_contract: bool,
     settle_ms: int = SETTLE_MS_DEFAULT,
     max_steps: int = MAX_STEPS_160,
+    track_coverage: bool = False,
 ) -> dict[str, Any]:
-    """Run frontier standalone (`frontier_only`) OR frontier + shared Layer-2/3 contract (`frontier_with_contract`)."""
+    """Run frontier standalone (`frontier_only`) OR frontier + shared Layer-2/3 contract (`frontier_with_contract`).
+
+    `track_coverage=True` (CF-04c) opts in to the fail-open goal-clause coverage guard: while any action
+    clause is not accounted for by an extracted requirement, the redundant auto-DONE never fires and
+    only provable no-op duplicates are skipped. False keeps the CF-04/CF-04b behaviour byte-identical."""
     t0 = time.perf_counter()
     backend.reset(task)
     before = backend.snapshot()
@@ -120,6 +125,7 @@ def run_episode_frontier_contract(
         TC.extract_goal_requirements(task["request"], before, has_confirmation=has_conf)
         if use_contract else []
     )
+    coverage = TC.goal_clause_coverage(task["request"], reqs) if (use_contract and track_coverage) else None
 
     if terminal is None:
         for step_idx in range(max_steps):
@@ -148,10 +154,10 @@ def run_episode_frontier_contract(
                     last_action = "DONE"
                     last_result = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
                     continue
-            if use_contract and TC.is_redundant_action(raw, reqs, before, snap, executed_actions):
+            if use_contract and TC.contract_redundant(raw, reqs, before, snap, executed_actions, coverage):
                 unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
                 redundant_stops += 1
-                if not unmet and reqs:
+                if TC.may_auto_complete(reqs, unmet, coverage):
                     srec["redundant_auto_complete"] = True
                     steps.append(srec)
                     terminal = "DONE"
@@ -159,7 +165,7 @@ def run_episode_frontier_contract(
                 srec["redundant_blocked"] = True
                 steps.append(srec)
                 last_action = raw
-                last_result = f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
+                last_result = _skipped_msg(unmet, coverage)
                 continue
 
             ok_pre, pre_msg = RSP.validate_action_preconditions(raw, snap, task.get("confirmation"))
@@ -206,6 +212,7 @@ def run_episode_frontier_contract(
         "premature_done_vetoes": veto_count, "redundant_stops": redundant_stops,
         "settle_unstable_count": settle_unstable_count,
         "reqs_extracted": [r.label for r in reqs],
+        **({"coverage": coverage.as_dict()} if coverage is not None else {}),
         "wall_s": round(time.perf_counter() - t0, 3),
         "steps": steps,
         "initial_desktop_snapshot": before,
@@ -223,9 +230,22 @@ def new_loop_state() -> dict[str, Any]:
     }
 
 
+def _skipped_msg(unmet: list[Any], coverage: Any) -> str:
+    """Model-facing feedback for a skipped action. The coverage-open branch (CF-04c) names the clauses the
+    contract cannot verify so the model keeps working on them instead of re-proposing the no-op."""
+    if TC.coverage_is_open(coverage):
+        return (
+            "SKIPPED: that action would not change anything (the state already holds); remaining unmet: "
+            f"{', '.join(u.label for u in unmet) or 'none extracted'}; still unverified: "
+            f"{'; '.join(coverage.residual_clauses) or 'n/a'}"
+        )
+    return f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
+
+
 # ============================================================================================= Layer 4 Live-Transport Hook
 def _transport_recovered_followup(
-    res: dict[str, Any], reqs: Any, before: dict[str, Any], backend: Any, executed_actions: list[str]
+    res: dict[str, Any], reqs: Any, before: dict[str, Any], backend: Any, executed_actions: list[str],
+    coverage: Any = None,
 ) -> tuple[bool, str | None]:
     """After a live transport fault on a mutation the socket backend never resends it; it returns
     `transport_recovered=True` plus the dispatch-authority verdict. Verify from a fresh snapshot: if the
@@ -234,7 +254,7 @@ def _transport_recovered_followup(
     if not res.get("transport_recovered"):
         return False, None
     fresh = backend.snapshot()
-    if reqs and not TC.unmet_requirements(reqs, before, fresh, executed_actions):
+    if TC.may_auto_complete(reqs, TC.unmet_requirements(reqs, before, fresh, executed_actions) if reqs else [], coverage):
         return True, None
     return False, (
         f"TRANSPORT_RECOVERY ({res.get('outcome_code')}): did NOT replay; authority applied="
@@ -257,6 +277,7 @@ def run_router_loop(
     use_contract: bool,
     start_step: int = 0,
     frontier_system: str | None = None,
+    coverage: Any = None,
 ) -> None:
     """Tier-1a (local, frozen tau) -> Tier-2 (frontier) loop from the CURRENT desktop state.
 
@@ -266,6 +287,10 @@ def run_router_loop(
     Mutates `st` in place. Behaviour is byte-identical to the r5 `transfer_a_4layer_router` loop when
     `start_step == 0` (parity is covered by the existing tests); `start_step > 0` lets the cascade
     hand off after Tier 0 with its steps already counted against `max_steps`.
+
+    `coverage` (CF-04c, `TC.GoalCoverage`): None keeps every legacy branch byte-identical. When it is
+    incomplete the loop fails open: no redundant/transport auto-DONE, a local DONE with nothing unmet
+    escalates to the frontier (`unverifiable_done`), and only provable no-op duplicates are skipped.
     """
     steps = st["steps"]
     executed_actions = st["executed_actions"]
@@ -303,13 +328,30 @@ def run_router_loop(
                     })
                     st["last_action"] = "DONE"
                     st["last_result"] = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
+                elif TC.coverage_is_open(coverage):
+                    # 1b. CF-04c fail-open: every EXTRACTED requirement is met, but some action clause is
+                    # not accounted for, so the contract cannot verify the local DONE -> frontier decides.
+                    st["escalated"] = True
+                    st["esc_reason"] = "unverifiable_done:" + " | ".join(coverage.residual_clauses or ("no_reqs",))
+                    st["esc_step"] = step_idx
+                    steps.append({
+                        "step": step_idx, "actor": "local_Q8_0_unverifiable_done",
+                        "raw": lraw, "seconds": lresp["seconds"],
+                        "min_tok_prob": lprob, "executed": False,
+                        "escalation_trigger": st["esc_reason"],
+                    })
+                    st["last_action"] = "DONE"
+                    st["last_result"] = (
+                        "NOT ACCEPTED: DONE cannot be verified yet; still unverified: "
+                        + "; ".join(coverage.residual_clauses or ("the request",))
+                    )
 
             if not st["escalated"]:
                 # 2. Layer-2 Redundant-action completion guard
-                if use_contract and TC.is_redundant_action(lraw, reqs, before, snap, executed_actions):
+                if use_contract and TC.contract_redundant(lraw, reqs, before, snap, executed_actions, coverage):
                     unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
                     st["redundant_stops"] += 1
-                    if not unmet and reqs:
+                    if TC.may_auto_complete(reqs, unmet, coverage):
                         steps.append({
                             "step": step_idx, "actor": "local_Q8_0_redundant_done",
                             "raw": lraw, "seconds": lresp["seconds"],
@@ -318,7 +360,10 @@ def run_router_loop(
                         st["terminal"] = "DONE"
                         break
                     st["escalated"] = True
-                    st["esc_reason"] = f"redundant_action_with_unmet:{','.join(u.label for u in unmet)}"
+                    st["esc_reason"] = (
+                        f"duplicate_noop_open_coverage:{lraw}" if TC.coverage_is_open(coverage)
+                        else f"redundant_action_with_unmet:{','.join(u.label for u in unmet)}"
+                    )
                     st["esc_step"] = step_idx
                     steps.append({
                         "step": step_idx, "actor": "local_Q8_0_abstained",
@@ -327,7 +372,10 @@ def run_router_loop(
                         "escalation_trigger": st["esc_reason"],
                     })
                     st["last_action"] = lraw
-                    st["last_result"] = f"SKIPPED redundant action; unmet requirements: {', '.join(u.label for u in unmet)}"
+                    st["last_result"] = (
+                        _skipped_msg(unmet, coverage) if TC.coverage_is_open(coverage)
+                        else f"SKIPPED redundant action; unmet requirements: {', '.join(u.label for u in unmet)}"
+                    )
 
             if not st["escalated"]:
                 # 3. Layer-2 Confirmatory Escalation Policy (frozen tau=0.84 + UNKNOWN)
@@ -362,7 +410,7 @@ def run_router_loop(
                     st["local_executed_before_esc"] += 1
                     st["last_action"] = lraw
                     st["last_result"] = json.dumps(res, sort_keys=True)
-                    done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions)
+                    done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions, coverage)
                     if done_now:
                         st["terminal"] = "DONE"
                         steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
@@ -406,10 +454,10 @@ def run_router_loop(
                 st["last_action"] = "DONE"
                 st["last_result"] = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
                 continue
-        if use_contract and TC.is_redundant_action(fraw, reqs, before, snap, executed_actions):
+        if use_contract and TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage):
             unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
             st["redundant_stops"] += 1
-            if not unmet and reqs:
+            if TC.may_auto_complete(reqs, unmet, coverage):
                 fstep["redundant_auto_complete"] = True
                 steps.append(fstep)
                 st["terminal"] = "DONE"
@@ -417,7 +465,7 @@ def run_router_loop(
             fstep["redundant_blocked"] = True
             steps.append(fstep)
             st["last_action"] = fraw
-            st["last_result"] = f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
+            st["last_result"] = _skipped_msg(unmet, coverage)
             continue
 
         ok_f, fmsg = RSP.validate_action_preconditions(fraw, snap, task.get("confirmation"))
@@ -449,7 +497,7 @@ def run_router_loop(
             executed_actions.append(fraw)
         st["last_action"] = fraw
         st["last_result"] = json.dumps(res, sort_keys=True)
-        done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions)
+        done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions, coverage)
         if done_now:
             st["terminal"] = "DONE"
             steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
