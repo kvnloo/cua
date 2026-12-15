@@ -250,16 +250,13 @@ def run_shard(tag: str, shard_idx: int, num_shards: int, fuse_min: int, bundle_p
         else:
             raise TimeoutError(f"[{name}] Timed out waiting for READY")
 
-        resume_flag = ""
-        if resume_gcs:
-            resume_flag = f" && gcloud storage cp {shlex.quote(resume_gcs)} /data/pilot_out/resume.json --quiet && "
         if num_shards == 1:
             extra_flags = "--run-reconnect --run-pilot50-ablation"
         else:
             extra_flags = "--run-reconnect" if shard_idx == 0 else "--run-pilot50-ablation"
-        resume_arg = "--resume-json /data/pilot_out/resume.json " if resume_gcs else ""
+        resume_arg = "--resume-json /tmp/resume.json " if resume_gcs else ""
         remote_cmd = (
-            (f"gcloud storage cp {shlex.quote(resume_gcs)} /data/pilot_out/resume.json --quiet && " if resume_gcs else "")
+            (f"gcloud storage cp {shlex.quote(resume_gcs)} /tmp/resume.json --quiet && " if resume_gcs else "")
             + "sudo python3 -u /data/pilot/live_router_pilot/run_transfer_a_eval.py "
             "--llama-bin /data/llama.cpp/build/bin "
             "--tuned-gguf /data/models/tuned_Q8_0.gguf "
