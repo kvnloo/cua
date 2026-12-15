@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""quiet-timed <label> <cmd...>: run <cmd> as ONE timed block on the exclusive quiet lane.
+
+Calibration-3 lanes kit (dedicated Ubuntu 24.04 VM). Semantics the harness relies on
+(harness/ar/README.md, runner/run_blocks.py):
+  - an exclusive flock on $AR_LANES/locks/quiet-lane.lock is held for exactly the block (wait <= 7200 s,
+    exit 75 if it never comes free); nothing else timed runs while it is held;
+  - hard cap 600 s per block: SIGTERM to the block's process group, SIGKILL 5 s later, rc 124;
+  - one receipt per block appended (under its own lock) to $AR_QUIET_RECEIPTS
+    (default $AR_LANES/quiet-lane-receipts.jsonl):
+    {"label","pid","acquired","released","rc","cmd_sha256","wait_s","held_s","capped"}.
+The command's exit code is passed through.
+"""
+import fcntl, hashlib, json, os, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+CAP_S = 600
+WAIT_S = 7200
+
+
+def iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{int(t * 1000) % 1000:03d}Z"
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print("usage: quiet-timed <label> <cmd...>", file=sys.stderr)
+        return 2
+    label, cmd = sys.argv[1], sys.argv[2:]
+    lanes = Path(os.environ.get("AR_LANES") or Path(__file__).resolve().parent.parent)
+    (lanes / "locks").mkdir(parents=True, exist_ok=True)
+    receipts = Path(os.environ.get("AR_QUIET_RECEIPTS") or lanes / "quiet-lane-receipts.jsonl")
+    lock = open(lanes / "locks/quiet-lane.lock", "a+")
+    t_wait = time.monotonic()
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() - t_wait > WAIT_S:
+                print(f"quiet-timed: lane busy > {WAIT_S}s", file=sys.stderr)
+                return 75
+            time.sleep(0.5)
+    wait_s = time.monotonic() - t_wait
+    acquired, m0 = time.time(), time.monotonic()
+    capped = False
+    proc = subprocess.Popen(cmd, start_new_session=True)
+    try:
+        rc = proc.wait(timeout=CAP_S)
+    except subprocess.TimeoutExpired:
+        capped = True
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        rc = 124
+    released, held = time.time(), time.monotonic() - m0
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    lock.close()
+    rec = {"label": label, "pid": proc.pid, "acquired": iso(acquired), "released": iso(released), "rc": rc,
+           "cmd_sha256": hashlib.sha256("\0".join(cmd).encode()).hexdigest()[:16],
+           "wait_s": round(wait_s, 3), "held_s": round(held, 3), "capped": capped}
+    with open(receipts, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(rec) + "\n")
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
