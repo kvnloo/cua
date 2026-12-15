@@ -206,7 +206,8 @@ class Tunnel:
                 self.proc.kill()
 
 
-def run_vm(tag: str, attempt: int, bundle: Path, sha: str, out_local: Path, gcs_out: str, resume: bool) -> dict[str, Any]:
+def run_vm(tag: str, attempt: int, bundle: Path, sha: str, out_local: Path, gcs_out: str, resume: bool,
+           sink: list[dict[str, Any]]) -> dict[str, Any]:
     name = f"hobbylm-ta2-{tag}-v{attempt}"
     gcs_root = f"{GCS_BASE}/{tag}/vm{attempt}"
     vdir = out_local / f"vm{attempt}"
@@ -222,6 +223,7 @@ def run_vm(tag: str, attempt: int, bundle: Path, sha: str, out_local: Path, gcs_
     ssh_meta.write_text(f"pilot:{(key_dir / 'id_ed25519.pub').read_text().strip()}\n")
     rec: dict[str, Any] = {"name": name, "attempt": attempt, "resume": resume, "zone": None, "create_t": None,
                            "delete_confirmed_t": None, "outcome": None, "tunnel_restarts": 0}
+    sink.append(rec)  # recorded even if this VM fails, so its cost is never dropped from the receipt
     tunnel: Tunnel | None = None
     try:
         for z in ZONES:
@@ -242,17 +244,22 @@ def run_vm(tag: str, attempt: int, bundle: Path, sha: str, out_local: Path, gcs_
         info = vm_info(name, rec["zone"]) or {}
         rec["scheduling"] = info.get("scheduling")
         ip = info["networkInterfaces"][0]["accessConfigs"][0]["natIP"]
-        ssh_base = ["ssh", "-i", str(priv), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+        ssh_base = ["ssh", "-F", "/dev/null", "-i", str(priv), "-o", "IdentitiesOnly=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "BatchMode=yes",
                     "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=15",
                     "-o", "ServerAliveInterval=20", "-o", "ServerAliveCountMax=3", "-o", "ExitOnForwardFailure=yes"]
         host = f"pilot@{ip}"
-        for i in range(1, 16):
-            chk = sp.run([*ssh_base, "-R", "18749:127.0.0.1:8749", host,
-                          "curl -sS --max-time 5 -o /dev/null -w 'HTTP_%{http_code}' http://127.0.0.1:18749/t0/v1/models"],
-                         capture_output=True, text=True, timeout=40)
+        for i in range(1, 41):
+            try:
+                chk = sp.run([*ssh_base, "-R", "18749:127.0.0.1:8749", host,
+                              "curl -sS --max-time 5 -o /dev/null -w 'HTTP_%{http_code}' http://127.0.0.1:18749/t0/v1/models"],
+                             capture_output=True, text=True, timeout=40)
+            except sp.TimeoutExpired:
+                log(f"[{name}] tunnel precheck {i}: ssh timeout")
+                continue
             if chk.returncode == 0 and "HTTP_200" in chk.stdout:
                 log(f"[{name}] reverse tunnel verified (attempt {i}, {rec['zone']})")
                 break
+            log(f"[{name}] tunnel precheck {i}: rc={chk.returncode} out={chk.stdout.strip()[-120:]!r} err={chk.stderr.strip()[-240:]!r}")
             time.sleep(8)
         else:
             raise RuntimeError("SSH tunnel precheck failed")
@@ -361,9 +368,8 @@ def main() -> None:
                     raise RuntimeError("refusing resume: a cua-/hobbylm- VM still exists")
                 if spent + (MAX_RUN_S / 3600) * (SPOT_N2_STD8_USD_HR + PD_SSD_50GB_USD_HR) > BUDGET_USD:
                     raise RuntimeError("refusing resume: would exceed budget")
-            rec = run_vm(a.tag, attempt, bundle, sha, out_local, gcs_out, resume=attempt > 1)
-            receipt["vms"].append(rec)
-            spent += rec.get("est_usd", 0.0)
+            rec = run_vm(a.tag, attempt, bundle, sha, out_local, gcs_out, resume=attempt > 1, sink=receipt["vms"])
+            spent = sum(v.get("est_usd", 0.0) for v in receipt["vms"])
             log(f"VM {attempt} outcome={rec['outcome']} wall={rec.get('wall_s')}s est_usd=${rec.get('est_usd')}")
             if rec["outcome"] == "DONE" or rec["outcome"] == "RUNNER_DIED":
                 break
@@ -373,6 +379,7 @@ def main() -> None:
         receipt["post_teardown_vm_list"] = remaining
         receipt["post_teardown_vm_count"] = len(remaining)
         receipt["post_teardown_check_t"] = time.time()
+        spent = sum(v.get("est_usd", 0.0) for v in receipt["vms"])
         receipt["est_total_usd"] = round(spent, 4)
         (out_local / "launch_receipt.json").write_text(json.dumps(receipt, indent=1, default=str) + "\n")
         log(f"teardown check: {len(remaining)} cua-/hobbylm- VMs; est total ${spent:.4f}; receipt {out_local / 'launch_receipt.json'}")
