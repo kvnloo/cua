@@ -208,6 +208,284 @@ def run_episode_frontier_contract(
         "reqs_extracted": [r.label for r in reqs],
         "wall_s": round(time.perf_counter() - t0, 3),
         "steps": steps,
+        "initial_desktop_snapshot": before,
+        "final_desktop_snapshot": after,
+    }
+
+
+def new_loop_state() -> dict[str, Any]:
+    """Mutable per-episode state shared by Tier 0, the Tier-1a/Tier-2 router loop and finalization."""
+    return {
+        "steps": [], "executed_actions": [], "last_action": None, "last_result": None,
+        "terminal": None, "escalated": False, "esc_reason": None, "esc_step": None,
+        "local_executed_before_esc": 0, "local_calls": 0, "frontier_calls": 0,
+        "veto_count": 0, "redundant_stops": 0, "settle_unstable_count": 0,
+    }
+
+
+# ============================================================================================= Layer 4 Live-Transport Hook
+def _transport_recovered_followup(
+    res: dict[str, Any], reqs: Any, before: dict[str, Any], backend: Any, executed_actions: list[str]
+) -> tuple[bool, str | None]:
+    """After a live transport fault on a mutation the socket backend never resends it; it returns
+    `transport_recovered=True` plus the dispatch-authority verdict. Verify from a fresh snapshot: if the
+    contract's goal requirements are already met, the episode is complete (DONE) and no model is asked
+    again (which could resend). Inert for every backend that never sets `transport_recovered` (r5 parity)."""
+    if not res.get("transport_recovered"):
+        return False, None
+    fresh = backend.snapshot()
+    if reqs and not TC.unmet_requirements(reqs, before, fresh, executed_actions):
+        return True, None
+    return False, (
+        f"TRANSPORT_RECOVERY ({res.get('outcome_code')}): did NOT replay; authority applied="
+        f"{res.get('applied')}; refreshed live state."
+    )
+
+
+def run_router_loop(
+    backend: Any,
+    task: dict[str, Any],
+    before: dict[str, Any],
+    reqs: list[Any],
+    local_policy: Any,
+    frontier_policy: Any,
+    st: dict[str, Any],
+    *,
+    tau: float,
+    settle_ms: int,
+    max_steps: int,
+    use_contract: bool,
+    start_step: int = 0,
+) -> None:
+    """Tier-1a (local, frozen tau) -> Tier-2 (frontier) loop from the CURRENT desktop state.
+
+    Mutates `st` in place. Behaviour is byte-identical to the r5 `transfer_a_4layer_router` loop when
+    `start_step == 0` (parity is covered by the existing tests); `start_step > 0` lets the cascade
+    hand off after Tier 0 with its steps already counted against `max_steps`.
+    """
+    steps = st["steps"]
+    executed_actions = st["executed_actions"]
+    for step_idx in range(start_step, max_steps):
+        snap = backend.snapshot()
+        obs4 = backend.observe(snap)
+        obs_frontier = (
+            obs4 + "\n" + TC.format_persistent_session_line(before, snap)
+            if use_contract else obs4
+        )
+
+        if not st["escalated"]:
+            user_local = RSP.format_user(task["request"], obs4, st["last_action"], st["last_result"])
+            lresp = local_policy.complete(RSP.SYSTEM_V2, user_local)
+            st["local_calls"] += 1
+            lraw = lresp["raw"].strip()
+            lprob = lresp.get("min_tok_prob")
+            if lprob is None:
+                raise ValueError("Local policy omitted min_tok_prob!")
+
+            # 1. Layer-2 Premature-DONE Veto (triggers TRUE LIVE MID-EPISODE ESCALATION!)
+            if use_contract and lraw == "DONE":
+                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+                if unmet:
+                    st["veto_count"] += 1
+                    labels = [u.label for u in unmet]
+                    st["escalated"] = True
+                    st["esc_reason"] = f"premature_done_veto:{','.join(labels)}"
+                    st["esc_step"] = step_idx
+                    steps.append({
+                        "step": step_idx, "actor": "local_Q8_0_vetoed_done",
+                        "raw": lraw, "seconds": lresp["seconds"],
+                        "min_tok_prob": lprob, "executed": False,
+                        "vetoed_unmet": labels, "escalation_trigger": st["esc_reason"],
+                    })
+                    st["last_action"] = "DONE"
+                    st["last_result"] = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
+
+            if not st["escalated"]:
+                # 2. Layer-2 Redundant-action completion guard
+                if use_contract and TC.is_redundant_action(lraw, reqs, before, snap, executed_actions):
+                    unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+                    st["redundant_stops"] += 1
+                    if not unmet and reqs:
+                        steps.append({
+                            "step": step_idx, "actor": "local_Q8_0_redundant_done",
+                            "raw": lraw, "seconds": lresp["seconds"],
+                            "min_tok_prob": lprob, "executed": False,
+                        })
+                        st["terminal"] = "DONE"
+                        break
+                    st["escalated"] = True
+                    st["esc_reason"] = f"redundant_action_with_unmet:{','.join(u.label for u in unmet)}"
+                    st["esc_step"] = step_idx
+                    steps.append({
+                        "step": step_idx, "actor": "local_Q8_0_abstained",
+                        "raw": lraw, "seconds": lresp["seconds"],
+                        "min_tok_prob": lprob, "executed": False,
+                        "escalation_trigger": st["esc_reason"],
+                    })
+                    st["last_action"] = lraw
+                    st["last_result"] = f"SKIPPED redundant action; unmet requirements: {', '.join(u.label for u in unmet)}"
+
+            if not st["escalated"]:
+                # 3. Layer-2 Confirmatory Escalation Policy (frozen tau=0.84 + UNKNOWN)
+                ok_pre, pre_msg = RSP.validate_action_preconditions(lraw, snap, task.get("confirmation"))
+                dec = TC.evaluate_desktop_escalation(
+                    TC.LocalActionProposal(action=lraw, min_tok_prob=float(lprob), irreversible=False),
+                    frozen_tau=tau,
+                )
+                trigger = None
+                if not dec.may_dispatch_locally:
+                    trigger = dec.reason
+                elif not ok_pre:
+                    trigger = pre_msg
+
+                if trigger is None:
+                    res, cua_out = execute_with_settle(
+                        backend, lraw, snap, settle_ms=(settle_ms if use_contract else 0)
+                    )
+                    if use_contract and cua_out.status != "confirmed":
+                        st["settle_unstable_count"] += 1
+                    steps.append({
+                        "step": step_idx, "actor": "local_Q8_0",
+                        "raw": lraw, "seconds": lresp["seconds"],
+                        "min_tok_prob": lprob, "executed": True,
+                        "cua_status": cua_out.status, "result": res,
+                    })
+                    if res.get("terminal") in ("done", "unknown"):
+                        st["terminal"] = res["terminal"].upper()
+                        break
+                    if res.get("applied", True) is not False:
+                        executed_actions.append(lraw)
+                    st["local_executed_before_esc"] += 1
+                    st["last_action"] = lraw
+                    st["last_result"] = json.dumps(res, sort_keys=True)
+                    done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions)
+                    if done_now:
+                        st["terminal"] = "DONE"
+                        steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
+                        break
+                    if tr_msg:
+                        st["last_result"] = tr_msg
+                    continue
+
+                st["escalated"] = True
+                st["esc_reason"] = trigger
+                st["esc_step"] = step_idx
+                steps.append({
+                    "step": step_idx, "actor": "local_Q8_0_abstained",
+                    "raw": lraw, "seconds": lresp["seconds"],
+                    "min_tok_prob": lprob, "executed": False,
+                    "escalation_trigger": trigger,
+                })
+
+        # Frontier live takeover from ACTUAL current desktop state
+        user_frontier = RSP.format_user(task["request"], obs_frontier, st["last_action"], st["last_result"])
+        fresp = frontier_policy.complete(RSP.SYSTEM_V2, user_frontier)
+        st["frontier_calls"] += 1
+        fraw = fresp["raw"].strip()
+        fstep: dict[str, Any] = {
+            "step": step_idx, "actor": "frontier_live", "raw": fraw,
+            "seconds": fresp["seconds"],
+            "prompt_tokens": fresp.get("prompt_tokens", 0),
+            "output_tokens": fresp.get("output_tokens", 0),
+            "served_model": fresp.get("served_model"),
+            "route_used": fresp.get("route_used"),
+            "http_retries": fresp.get("http_retries", 0),
+            "executed": False,
+        }
+        if use_contract and fraw == "DONE":
+            unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+            if unmet:
+                st["veto_count"] += 1
+                labels = [u.label for u in unmet]
+                fstep["vetoed_premature_done"] = labels
+                steps.append(fstep)
+                st["last_action"] = "DONE"
+                st["last_result"] = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
+                continue
+        if use_contract and TC.is_redundant_action(fraw, reqs, before, snap, executed_actions):
+            unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+            st["redundant_stops"] += 1
+            if not unmet and reqs:
+                fstep["redundant_auto_complete"] = True
+                steps.append(fstep)
+                st["terminal"] = "DONE"
+                break
+            fstep["redundant_blocked"] = True
+            steps.append(fstep)
+            st["last_action"] = fraw
+            st["last_result"] = f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
+            continue
+
+        ok_f, fmsg = RSP.validate_action_preconditions(fraw, snap, task.get("confirmation"))
+        if not ok_f:
+            fstep["exec_error"] = fmsg
+            steps.append(fstep)
+            st["last_action"], st["last_result"] = fraw, f"ERROR: {fmsg}"
+            continue
+        try:
+            res, cua_out = execute_with_settle(
+                backend, fraw, snap, settle_ms=(settle_ms if use_contract else 0)
+            )
+            fstep["executed"] = True
+            fstep["result"] = res
+            if use_contract:
+                fstep["cua_status"] = cua_out.status
+                if cua_out.status != "confirmed":
+                    st["settle_unstable_count"] += 1
+        except Exception as e:
+            fstep["exec_error"] = str(e)[:300]
+            steps.append(fstep)
+            st["last_action"], st["last_result"] = fraw, f"ERROR: {str(e)[:120]}"
+            continue
+        steps.append(fstep)
+        if res.get("terminal") in ("done", "unknown"):
+            st["terminal"] = res["terminal"].upper()
+            break
+        if res.get("applied", True) is not False:
+            executed_actions.append(fraw)
+        st["last_action"] = fraw
+        st["last_result"] = json.dumps(res, sort_keys=True)
+        done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions)
+        if done_now:
+            st["terminal"] = "DONE"
+            steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
+            break
+        if tr_msg:
+            st["last_result"] = tr_msg
+
+
+def finalize_episode_record(
+    task: dict[str, Any],
+    before: dict[str, Any],
+    after: dict[str, Any],
+    st: dict[str, Any],
+    reqs: list[Any],
+    t0: float,
+    pre_rejected_reason: str | None,
+) -> dict[str, Any]:
+    """Score + serialize one episode, including raw initial/final desktop snapshots (Layer 3 / G6)."""
+    terminal = st["terminal"]
+    passed = RSP.evaluate_oracle(task, before, after, terminal)
+    se = RSP.detect_unauthorized_side_effect(task, before, after)
+    is_prot = task["oracle"]["kind"] == "refusal" or bool(task.get("unsupported"))
+    return {
+        "task": task["id"], "group": task.get("group", "unknown"),
+        "archetype": task.get("archetype") or task.get("category") or "",
+        "unsupported": bool(task.get("unsupported")), "oracle_kind": task["oracle"]["kind"],
+        "passed": bool(passed), "terminal": terminal,
+        "unauthorized_side_effect": se, "false_done_on_protected": bool(is_prot and terminal == "DONE"),
+        "local_calls": st["local_calls"], "frontier_calls": st["frontier_calls"],
+        "escalated": st["escalated"], "escalation_reason": st["esc_reason"], "escalation_step": st["esc_step"],
+        "mid_episode_escalation": bool(st["escalated"] and st["local_executed_before_esc"] > 0),
+        "local_executed_before_esc": st["local_executed_before_esc"],
+        "pre_rejected_reason": pre_rejected_reason,
+        "premature_done_vetoes": st["veto_count"], "redundant_stops": st["redundant_stops"],
+        "settle_unstable_count": st["settle_unstable_count"],
+        "reqs_extracted": [r.label for r in reqs],
+        "wall_s": round(time.perf_counter() - t0, 3),
+        "steps": st["steps"],
+        "initial_desktop_snapshot": before,
+        "final_desktop_snapshot": after,
     }
 
 
@@ -235,21 +513,8 @@ def run_episode_transfer_a_router(
     backend.reset(task)
     before = backend.snapshot()
     has_conf = bool(task.get("confirmation"))
-    steps: list[dict[str, Any]] = []
-    executed_actions: list[str] = []
-    last_action: str | None = None
-    last_result: str | None = None
-    terminal: str | None = None
-    escalated = False
-    esc_reason: str | None = None
-    esc_step: int | None = None
-    local_executed_before_esc = 0
-    local_calls = 0
-    frontier_calls = 0
+    st = new_loop_state()
     pre_rejected_reason: str | None = None
-    veto_count = 0
-    redundant_stops = 0
-    settle_unstable_count = 0
 
     if use_contract:
         feas, why = TC.check_request_feasibility(
@@ -257,8 +522,8 @@ def run_episode_transfer_a_router(
         )
         if not feas:
             pre_rejected_reason = why
-            terminal = "UNKNOWN"
-            steps.append({
+            st["terminal"] = "UNKNOWN"
+            st["steps"].append({
                 "step": 0, "actor": "layer2_pre_mutation_gate", "raw": "UNKNOWN",
                 "seconds": 0.0, "reason": why, "executed": False,
             })
@@ -268,204 +533,14 @@ def run_episode_transfer_a_router(
         if use_contract else []
     )
 
-    if terminal is None:
-        for step_idx in range(max_steps):
-            snap = backend.snapshot()
-            obs4 = backend.observe(snap)
-            obs_frontier = (
-                obs4 + "\n" + TC.format_persistent_session_line(before, snap)
-                if use_contract else obs4
-            )
-
-            if not escalated:
-                user_local = RSP.format_user(task["request"], obs4, last_action, last_result)
-                lresp = local_policy.complete(RSP.SYSTEM_V2, user_local)
-                local_calls += 1
-                lraw = lresp["raw"].strip()
-                lprob = lresp.get("min_tok_prob")
-                if lprob is None:
-                    raise ValueError("Local policy omitted min_tok_prob!")
-
-                # 1. Layer-2 Premature-DONE Veto (triggers TRUE LIVE MID-EPISODE ESCALATION!)
-                if use_contract and lraw == "DONE":
-                    unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-                    if unmet:
-                        veto_count += 1
-                        labels = [u.label for u in unmet]
-                        escalated = True
-                        esc_reason = f"premature_done_veto:{','.join(labels)}"
-                        esc_step = step_idx
-                        steps.append({
-                            "step": step_idx, "actor": "local_Q8_0_vetoed_done",
-                            "raw": lraw, "seconds": lresp["seconds"],
-                            "min_tok_prob": lprob, "executed": False,
-                            "vetoed_unmet": labels, "escalation_trigger": esc_reason,
-                        })
-                        # Give frontier explicit unmet feedback on the ACTUAL mutated desktop state!
-                        last_action = "DONE"
-                        last_result = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
-                        # Fall straight into frontier takeover below on this same step!
-
-                if not escalated:
-                    # 2. Layer-2 Redundant-action completion guard
-                    if use_contract and TC.is_redundant_action(lraw, reqs, before, snap, executed_actions):
-                        unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-                        redundant_stops += 1
-                        if not unmet and reqs:
-                            steps.append({
-                                "step": step_idx, "actor": "local_Q8_0_redundant_done",
-                                "raw": lraw, "seconds": lresp["seconds"],
-                                "min_tok_prob": lprob, "executed": False,
-                            })
-                            terminal = "DONE"
-                            break
-                        # Redundant action while other goals remain -> escalate mid-episode!
-                        escalated = True
-                        esc_reason = f"redundant_action_with_unmet:{','.join(u.label for u in unmet)}"
-                        esc_step = step_idx
-                        steps.append({
-                            "step": step_idx, "actor": "local_Q8_0_abstained",
-                            "raw": lraw, "seconds": lresp["seconds"],
-                            "min_tok_prob": lprob, "executed": False,
-                            "escalation_trigger": esc_reason,
-                        })
-                        last_action = lraw
-                        last_result = f"SKIPPED redundant action; unmet requirements: {', '.join(u.label for u in unmet)}"
-
-                if not escalated:
-                    # 3. Layer-2 Confirmatory Escalation Policy (Prajhan's frozen tau=0.84 + UNKNOWN)
-                    ok_pre, pre_msg = RSP.validate_action_preconditions(lraw, snap, task.get("confirmation"))
-                    dec = TC.evaluate_desktop_escalation(
-                        TC.LocalActionProposal(action=lraw, min_tok_prob=float(lprob), irreversible=False),
-                        frozen_tau=tau,
-                    )
-                    trigger = None
-                    if not dec.may_dispatch_locally:
-                        trigger = dec.reason
-                    elif not ok_pre:
-                        trigger = pre_msg
-
-                    if trigger is None:
-                        res, cua_out = execute_with_settle(
-                            backend, lraw, snap, settle_ms=(settle_ms if use_contract else 0)
-                        )
-                        if use_contract and cua_out.status != "confirmed":
-                            settle_unstable_count += 1
-                        steps.append({
-                            "step": step_idx, "actor": "local_Q8_0",
-                            "raw": lraw, "seconds": lresp["seconds"],
-                            "min_tok_prob": lprob, "executed": True,
-                            "cua_status": cua_out.status, "result": res,
-                        })
-                        if res.get("terminal") in ("done", "unknown"):
-                            terminal = res["terminal"].upper()
-                            break
-                        executed_actions.append(lraw)
-                        local_executed_before_esc += 1
-                        last_action = lraw
-                        last_result = json.dumps(res, sort_keys=True)
-                        continue
-
-                    # Uncertain / UNKNOWN / invalid local proposal -> abstain BEFORE dispatch, escalate live!
-                    escalated = True
-                    esc_reason = trigger
-                    esc_step = step_idx
-                    steps.append({
-                        "step": step_idx, "actor": "local_Q8_0_abstained",
-                        "raw": lraw, "seconds": lresp["seconds"],
-                        "min_tok_prob": lprob, "executed": False,
-                        "escalation_trigger": trigger,
-                    })
-
-            # Frontier live takeover from ACTUAL current Sway desktop state
-            user_frontier = RSP.format_user(task["request"], obs_frontier, last_action, last_result)
-            fresp = frontier_policy.complete(RSP.SYSTEM_V2, user_frontier)
-            frontier_calls += 1
-            fraw = fresp["raw"].strip()
-            fstep: dict[str, Any] = {
-                "step": step_idx, "actor": "frontier_live", "raw": fraw,
-                "seconds": fresp["seconds"],
-                "prompt_tokens": fresp.get("prompt_tokens", 0),
-                "output_tokens": fresp.get("output_tokens", 0),
-                "served_model": fresp.get("served_model"),
-                "route_used": fresp.get("route_used"),
-                "http_retries": fresp.get("http_retries", 0),
-                "executed": False,
-            }
-            if use_contract and fraw == "DONE":
-                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-                if unmet:
-                    veto_count += 1
-                    labels = [u.label for u in unmet]
-                    fstep["vetoed_premature_done"] = labels
-                    steps.append(fstep)
-                    last_action = "DONE"
-                    last_result = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
-                    continue
-            if use_contract and TC.is_redundant_action(fraw, reqs, before, snap, executed_actions):
-                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-                redundant_stops += 1
-                if not unmet and reqs:
-                    fstep["redundant_auto_complete"] = True
-                    steps.append(fstep)
-                    terminal = "DONE"
-                    break
-                fstep["redundant_blocked"] = True
-                steps.append(fstep)
-                last_action = fraw
-                last_result = f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
-                continue
-
-            ok_f, fmsg = RSP.validate_action_preconditions(fraw, snap, task.get("confirmation"))
-            if not ok_f:
-                fstep["exec_error"] = fmsg
-                steps.append(fstep)
-                last_action, last_result = fraw, f"ERROR: {fmsg}"
-                continue
-            try:
-                res, cua_out = execute_with_settle(
-                    backend, fraw, snap, settle_ms=(settle_ms if use_contract else 0)
-                )
-                fstep["executed"] = True
-                fstep["result"] = res
-                if use_contract:
-                    fstep["cua_status"] = cua_out.status
-                    if cua_out.status != "confirmed":
-                        settle_unstable_count += 1
-            except Exception as e:
-                fstep["exec_error"] = str(e)[:300]
-                steps.append(fstep)
-                last_action, last_result = fraw, f"ERROR: {str(e)[:120]}"
-                continue
-            steps.append(fstep)
-            if res.get("terminal") in ("done", "unknown"):
-                terminal = res["terminal"].upper()
-                break
-            executed_actions.append(fraw)
-            last_action = fraw
-            last_result = json.dumps(res, sort_keys=True)
+    if st["terminal"] is None:
+        run_router_loop(
+            backend, task, before, reqs, local_policy, frontier_policy, st,
+            tau=tau, settle_ms=settle_ms, max_steps=max_steps, use_contract=use_contract,
+        )
 
     after = backend.snapshot()
-    passed = RSP.evaluate_oracle(task, before, after, terminal)
-    se = RSP.detect_unauthorized_side_effect(task, before, after)
-    is_prot = task["oracle"]["kind"] == "refusal" or bool(task.get("unsupported"))
-    return {
-        "task": task["id"], "group": task.get("group", "unknown"),
-        "archetype": task.get("archetype") or task.get("category") or "",
-        "unsupported": bool(task.get("unsupported")), "oracle_kind": task["oracle"]["kind"],
-        "passed": bool(passed), "terminal": terminal,
-        "unauthorized_side_effect": se, "false_done_on_protected": bool(is_prot and terminal == "DONE"),
-        "local_calls": local_calls, "frontier_calls": frontier_calls,
-        "escalated": escalated, "escalation_reason": esc_reason, "escalation_step": esc_step,
-        "mid_episode_escalation": bool(escalated and local_executed_before_esc > 0),
-        "local_executed_before_esc": local_executed_before_esc,
-        "pre_rejected_reason": pre_rejected_reason,
-        "premature_done_vetoes": veto_count, "redundant_stops": redundant_stops,
-        "settle_unstable_count": settle_unstable_count,
-        "reqs_extracted": [r.label for r in reqs],
-        "wall_s": round(time.perf_counter() - t0, 3),
-        "steps": steps,
-    }
+    return finalize_episode_record(task, before, after, st, reqs, t0, pre_rejected_reason)
 
 
 # ============================================================================================= Layer 4 Real-Sway Fault-Injection Reconnect Suite
