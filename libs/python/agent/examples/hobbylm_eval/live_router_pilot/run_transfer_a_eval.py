@@ -278,6 +278,9 @@ def run_router_loop(
     start_step: int = 0,
     frontier_system: str | None = None,
     coverage: Any = None,
+    request_text: str | None = None,
+    frontier_note: str | None = None,
+    action_guard: Any = None,
 ) -> None:
     """Tier-1a (local, frozen tau) -> Tier-2 (frontier) loop from the CURRENT desktop state.
 
@@ -291,7 +294,15 @@ def run_router_loop(
     `coverage` (CF-04c, `TC.GoalCoverage`): None keeps every legacy branch byte-identical. When it is
     incomplete the loop fails open: no redundant/transport auto-DONE, a local DONE with nothing unmet
     escalates to the frontier (`unverifiable_done`), and only provable no-op duplicates are skipped.
+
+    CF-10 (cascade_v5) opt-in hand-off hooks; all default to None, which keeps every caller byte-identical:
+    `request_text` replaces `task["request"]` in BOTH the local and the frontier prompt (the residual
+    clauses Tier 0 did not complete); `frontier_note` is appended to every frontier observation (a
+    persistent "already done" line the next step cannot overwrite); `action_guard(raw, snap)` returns a
+    message when `raw` would re-execute an already-satisfied completed clause. A guarded local proposal
+    escalates; a guarded frontier proposal is recorded, not executed, and the loop continues.
     """
+    req_text = task["request"] if request_text is None else request_text
     steps = st["steps"]
     executed_actions = st["executed_actions"]
     for step_idx in range(start_step, max_steps):
@@ -301,9 +312,11 @@ def run_router_loop(
             obs4 + "\n" + TC.format_persistent_session_line(before, snap)
             if use_contract else obs4
         )
+        if frontier_note:
+            obs_frontier = obs_frontier + "\n" + frontier_note
 
         if not st["escalated"]:
-            user_local = RSP.format_user(task["request"], obs4, st["last_action"], st["last_result"])
+            user_local = RSP.format_user(req_text, obs4, st["last_action"], st["last_result"])
             lresp = local_policy.complete(RSP.SYSTEM_V2, user_local)
             st["local_calls"] += 1
             lraw = lresp["raw"].strip()
@@ -345,6 +358,23 @@ def run_router_loop(
                         "NOT ACCEPTED: DONE cannot be verified yet; still unverified: "
                         + "; ".join(coverage.residual_clauses or ("the request",))
                     )
+
+            if not st["escalated"] and action_guard is not None:
+                # 1c. CF-10 completed-clause guard: never re-execute a clause Tier 0 already satisfied.
+                gmsg = action_guard(lraw, snap)
+                if gmsg:
+                    st["completed_clause_blocks"] = st.get("completed_clause_blocks", 0) + 1
+                    st["escalated"] = True
+                    st["esc_reason"] = f"completed_clause_guard:{lraw}"
+                    st["esc_step"] = step_idx
+                    steps.append({
+                        "step": step_idx, "actor": "local_Q8_0_completed_clause_blocked",
+                        "raw": lraw, "seconds": lresp["seconds"],
+                        "min_tok_prob": lprob, "executed": False,
+                        "escalation_trigger": st["esc_reason"], "guard": gmsg,
+                    })
+                    st["last_action"] = lraw
+                    st["last_result"] = gmsg
 
             if not st["escalated"]:
                 # 2. Layer-2 Redundant-action completion guard
@@ -430,7 +460,7 @@ def run_router_loop(
                 })
 
         # Frontier live takeover from ACTUAL current desktop state
-        user_frontier = RSP.format_user(task["request"], obs_frontier, st["last_action"], st["last_result"])
+        user_frontier = RSP.format_user(req_text, obs_frontier, st["last_action"], st["last_result"])
         fresp = frontier_policy.complete(frontier_system or RSP.SYSTEM_V2, user_frontier)
         st["frontier_calls"] += 1
         fraw = fresp["raw"].strip()
@@ -453,6 +483,15 @@ def run_router_loop(
                 steps.append(fstep)
                 st["last_action"] = "DONE"
                 st["last_result"] = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
+                continue
+        if action_guard is not None:
+            gmsg = action_guard(fraw, snap)
+            if gmsg:
+                st["completed_clause_blocks"] = st.get("completed_clause_blocks", 0) + 1
+                fstep["completed_clause_blocked"] = gmsg
+                steps.append(fstep)
+                st["last_action"] = fraw
+                st["last_result"] = gmsg
                 continue
         if use_contract and TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage):
             unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
