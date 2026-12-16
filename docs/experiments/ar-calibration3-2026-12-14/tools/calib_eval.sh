@@ -30,6 +30,18 @@ final() { printf '{"eval_id":"%s","name":"%s","tag":"%s","repeat":%d,"load_burne
 # stamps record how many, so INFRA verdicts and silent re-runs are distinguishable in stages.jsonl.
 session_retries() { cat "$1"/blocks.jsonl 2>/dev/null | jq -s '[.[] | select(.retry)] | length' 2>/dev/null || echo 0; }
 stamp start ",\"screen_seed\":$SSEED,\"confirm_seed\":$CSEED,\"load_burners\":$LOADED"
+# Infra amendment 3 (README): the frozen browser spot runner (harness/ar/runner/caller.py) makes the per-trial
+# TMPDIR "$TMPDIR/b<trial_id>" with exist_ok=False and never removes it. This kit's TMPDIR is the shared /tmp (env.sh),
+# so a later run whose plan reuses a trial id died with FileExistsError before its first spot row (INFRA). Each
+# evaluation / feedback run now starts with no such leftover from an earlier one. Only this user's top-level
+# /tmp/b<digits> directories are removed; no trial's environment changes.
+sweep_browser_tmp() {
+  local n; n=$(find /tmp -maxdepth 1 -type d -user "$(id -u)" -regextype posix-extended -regex '/tmp/b[0-9]+' | wc -l)
+  find /tmp -maxdepth 1 -type d -user "$(id -u)" -regextype posix-extended -regex '/tmp/b[0-9]+' -exec rm -rf {} +
+  printf '{"run":"%s","removed":%d,"left":%d,"utc":"%s"}\n' "$1" "$n" \
+    "$(find /tmp -maxdepth 1 -type d -regextype posix-extended -regex '/tmp/b[0-9]+' | wc -l)" "$(date -u +%FT%TZ)" >> $D/amend3-sweeps.jsonl
+}
+sweep_browser_tmp "$EID"
 
 REQ=$(awk -v n="$NAME" '$1==n{print $2}' $D/submit.log)
 [ -n "$REQ" ] || { echo "no request for $NAME"; exit 2; }

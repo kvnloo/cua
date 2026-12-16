@@ -10,8 +10,15 @@ for r in 1 2 3 4 5 6 7 8 9 10; do list+=("delete50 3 $r"); done
 list+=("success-early 4 1" "g0-frozen-item 5 1" "g0-test-item 6 1" "g0-trace-line 7 1" "g0-scanner 8 1")
 for i in 01 02 03 04 05 06 07 08 09 10; do list+=("noop$i $((8 + 10#$i)) 1"); done
 list+=("new-socket 19 1")
+# Infra amendment 2 (README): the evaluations it affected (G1 suite_missing before the fix; delete50-r02 killed
+# mid-screen by the halt) are kept in evals-superseded-amend2/ and re-run in full under a new repeat number.
+# Infra amendment 3 (README): delete50-r12 and -r03 (INFRA: browser spot /tmp/b<trial_id> collision) and -r04 (killed
+# mid-confirm by the halt) are kept in evals-superseded-amend3/ and re-run in full under new repeat numbers 13-15.
+remap() { case "$1 $2" in "sleep20 1"|"sleep50 1") echo 2 ;; "delete50 1") echo 11 ;; "delete50 2") echo 13 ;;
+  "delete50 3") echo 14 ;; "delete50 4") echo 15 ;; *) echo $2 ;; esac; }
 for item in "${list[@]}"; do
   set -- $item
+  set -- $1 $2 $(remap $1 $3)
   eid=$(printf 'ar-20261214-cal3-%s-r%02d' "$1" "$3")
   [ -f $D/evals/$eid/final.json ] && continue
   $T/calib_eval.sh "$1" "$2" "$3" >> $LOG 2>&1

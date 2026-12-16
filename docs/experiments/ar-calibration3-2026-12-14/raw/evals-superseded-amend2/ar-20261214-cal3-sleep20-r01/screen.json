@@ -1,0 +1,59 @@
+{
+ "ci95": [
+  0.04255300571610562,
+  0.07402175186111157
+ ],
+ "delta": 0.05776002691272492,
+ "eval_id": "ar-20261214-cal3-sleep20-r01",
+ "failed_gate": "G1",
+ "gates": [
+  {
+   "gate": "G0",
+   "pass": true,
+   "reasons": []
+  },
+  {
+   "gate": "G1",
+   "pass": false,
+   "reasons": [
+    "suite_missing:cua-driver-core --lib"
+   ]
+  }
+ ],
+ "mechanism_span_ms": {
+  "candidate_median": 71.806678,
+  "champion_median": 51.630022,
+  "pairs": 19
+ },
+ "median_diff_ms": 16.144464999999997,
+ "median_ms": {
+  "candidate": 313.701555,
+  "champion": 297.225141
+ },
+ "metric": "T_act",
+ "n_pairs": 24,
+ "pairs_trace_on_off": [
+  19,
+  5
+ ],
+ "rank_rule": "G0-G4 pass and delta(T_act) <= -0.01980 and ci95_hi < 0",
+ "ranks": false,
+ "schema": "ar.calibration_screen.v2",
+ "seed": 20262225,
+ "sigma_ln": 0.03991872289328803,
+ "tau": 0.02,
+ "verdict": "REJECT",
+ "whole_task": {
+  "ci95": [
+   0.024154250321979803,
+   0.04064697096784743
+  ],
+  "delta": 0.032249776494009987,
+  "median_T_ms": {
+   "candidate": 615.5985225,
+   "champion": 597.1273575
+  },
+  "n_pairs": 24,
+  "sigma_ln": 0.02108229481834721
+ }
+}

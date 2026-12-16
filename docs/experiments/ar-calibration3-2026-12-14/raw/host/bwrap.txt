@@ -1,0 +1,2 @@
+bwrap --dev-bind / / --unshare-pid --die-with-parent --proc /proc --setenv AR_SESSION_PIDNS 1 -- sh -c tr "\0" " " </proc/1/cmdline; echo; cat /proc/self/status | grep NSpid 
+NSpid:	4

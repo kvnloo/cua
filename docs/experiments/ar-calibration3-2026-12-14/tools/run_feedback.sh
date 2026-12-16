@@ -7,6 +7,18 @@ OUT=$1; KIND=$2; PAIRS=$3; SEED=$4
 BIN=$CHAMP
 PY=$H/libs/cua-driver/examples/jev-use/.venv/bin/python
 mkdir -p $OUT/chunks $OUT/raw $OUT/work $OUT/logs
+# Infra amendment 3 (README): the frozen browser spot runner (harness/ar/runner/caller.py) makes the per-trial
+# TMPDIR "$TMPDIR/b<trial_id>" with exist_ok=False and never removes it. This kit's TMPDIR is the shared /tmp (env.sh),
+# so a later run whose plan reuses a trial id died with FileExistsError before its first spot row (INFRA). Each
+# evaluation / feedback run now starts with no such leftover from an earlier one. Only this user's top-level
+# /tmp/b<digits> directories are removed; no trial's environment changes.
+sweep_browser_tmp() {
+  local n; n=$(find /tmp -maxdepth 1 -type d -user "$(id -u)" -regextype posix-extended -regex '/tmp/b[0-9]+' | wc -l)
+  find /tmp -maxdepth 1 -type d -user "$(id -u)" -regextype posix-extended -regex '/tmp/b[0-9]+' -exec rm -rf {} +
+  printf '{"run":"%s","removed":%d,"left":%d,"utc":"%s"}\n' "$1" "$n" \
+    "$(find /tmp -maxdepth 1 -type d -regextype posix-extended -regex '/tmp/b[0-9]+' | wc -l)" "$(date -u +%FT%TZ)" >> $D/amend3-sweeps.jsonl
+}
+sweep_browser_tmp "cal3-feedback-$KIND"
 if [ "$KIND" = browser ]; then
   python3 $H/harness/ar/runner/plan.py --eval-id cal3-feedback-browser --champion $BIN --candidate $BIN --pairs 0 \
     --spot-browser-pairs $PAIRS --no-controls --seed $SEED --out $OUT/plan.json

@@ -12,7 +12,13 @@ cd "$WT/libs/cua-driver/rust" || exit 2
 echo "build start label=$LABEL head=$(git rev-parse HEAD)"
 rustc --version; cargo --version
 t0=$(date +%s)
-for p in $(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r '.packages[].name'); do
+# Clean every package whose source is under $WT: the workspace members AND the repo-local path
+# dependencies outside the rust workspace (e.g. libs/cua/crates/cua-telemetry). The check below counts every
+# Fresh unit under $WT, so the clean set must cover the same packages. (Infra amendment 1, 2026-12-15: the
+# earlier --no-deps loop missed cua-telemetry, so every build after the first in a target dir reported
+# "Fresh workspace units: 1".)
+for p in $(cargo metadata --locked --offline --format-version 1 | jq -r --arg wt "$WT/" \
+             '.packages[] | select(.manifest_path | startswith($wt)) | .name' | sort -u); do
   cargo clean --release --offline -p "$p" 2>/dev/null
 done
 cargo build --locked --offline --release -v -p cua-driver --features portal-input 2>&1 | tee "$CARGO_TARGET_DIR/.build-$LABEL.log"
