@@ -208,17 +208,37 @@ Two facts bear on the ruling:
   empty and `verify_artifacts.py` crashed on it. The filter now parses the label. The run was re-packaged, giving
   166 receipts. No verdict, gate or prereg value depends on this filter. (The code comment says "matched 1 of 166".
   The first packet file was in fact a single newline, 0 receipts.)
+- **Post-run verifier fix** (verifier only): `verify_artifacts.py`'s amendment-1 ordering check compared the last
+  superseded G1 row with the first A/A block using a strict `<` at 1 s resolution. They fell in the same second
+  (20:49:52Z against 20:49:52.794Z). The check now requires the logged `g1 done` driver step, which runs only after
+  `g1-all.sh` exits and before `run_aa.sh` starts, and uses `<=` at 1 s. It now passes all 143 checks.
 - **Verification:** `verify_artifacts.py` passed with 0 failing checks, on the VM (`raw/verify-artifacts-vm.out`) and
   again on the harvested packet before this commit.
 - **Concurrency disclosure:** during finalisation (from about 00:06Z on 2026-12-16), two operator agent sessions
   acted on this run at the same time:
   - Both made the same `package.py` fix (one landed first).
-  - One re-packaged and ran the VM verify.
-  - The other wrote this README and the commit.
-  - Teardown ran at 00:09:42–00:10:43Z.
+  - One re-packaged, ran the VM verify and the teardown (00:09:42–00:10:43Z), and committed the packet with its
+    own README (`b2fa84d689`).
+  - The other session's README (`c8bb88b96e`) replaced it. The packet data is byte-identical in both commits. The
+    replacement adds the strict reading of the amendment clause; this version keeps the first README's findings
+    and its verifier-fix disclosure.
 
   The measured run itself (20:11Z–00:05:09Z) was driven by one session only. Every timed trial held
   `quiet-lane.lock`.
+
+## Findings
+
+- **The dose fix works and fails closed.** The loaded stall share was about 0.56, about 317× the unloaded R3 median
+  and well above the 0.05 floor. Two safeguards also worked: the preflight check, and the refusal of a numeric dose
+  ≤ the CPU count.
+- **G7 passes on this faster host, but the unloaded mechanism share is high.** The unloaded R3 share was 1.46–1.60
+  across the 10 repeats (`raw/cal3-results.jsonl`); calibration 2 saw 0.98–1.03. On this c2 host the traced-phase
+  saving (≈ 51 ms) is larger than the end-to-end T_act saving (≈ 34 ms). The trace-off Δ stays inside the band on
+  every repeat, so G7 passes. Under load the share is 0.89 / 1.04.
+- **The effect is smaller than on the lanes host.** R3 confirm Δ is −0.114 to −0.123 (calibration 2: about −0.18),
+  and the champion T_act median is about 296 ms unloaded. Under load (R10) the confirm Δ is −0.17 / −0.15, with a
+  champion T_act median of about 365 ms.
+- **No false KEEPs: 0 of 10 noops ranked.** Every noop screen Δ stays within ±0.012, inside tau.
 
 ## Cost and throughput
 
@@ -238,8 +258,9 @@ Two facts bear on the ruling:
   floor, and the trace-unset Δ (−0.170) is centred in its band.
 - **R7 screen deltas.** All 10 noops sit within ±0.012 of 0, far from the −ln(1.02) = −0.0198 rank threshold. The
   closest is noop01 at −0.0100.
-- **A/A.** The T_act CI is ±0.011, with sigma_ln 0.037 on a dedicated 16-CPU VM, close to calibration 2's quiet
-  host. tau stays at the floor.
+- **A/A.** The T_act CI is ±0.011, with sigma_ln 0.037 on a dedicated 16-CPU VM. tau stays at the floor.
+- **R3 mechanism share** is 1.46–1.60 (see Findings). This is far from the 0.7 floor, but it is outside
+  calibration 2's range, and the G7 rule has no upper bound.
 
 ## Files
 
