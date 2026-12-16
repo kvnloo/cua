@@ -205,6 +205,31 @@ _BRIGHTNESS_RE = re.compile(
     r"\b(brightness|brighten\b|dim(?:mer)?\s+(?:the\s+)?(?:screen|display)|"
     r"(?:screen|display)\s+(?:is\s+too\s+)?(?:bright|dim)|dim\s+it)\b", re.I
 )
+# CF-10b (c5-20): theme words are not hardware brightness. A "weak" screen/display + bright/dim phrase
+# ("make the screen bright again with the light theme") is a theme request when the request names a theme;
+# strong hardware evidence (brightness, backlight, dim/brighten the screen, "the display is too bright",
+# "screen brighter") stays refused whatever else the request says.
+_HW_BRIGHTNESS_RE = re.compile(
+    r"\b(?:brightness|backlight|dim\s+it\b|brighten(?!\s+(?:up\s+)?(?:the\s+|my\s+)?(?:theme|look|appearance|ui|interface|colou?r\s+scheme)\b)|"
+    r"dim(?:mer)?\s+(?:the\s+|my\s+)?(?:screen|display|monitor)|"
+    r"(?:screen|display|monitor)\s+(?:is\s+)?(?:way\s+|much\s+|too\s+|so\s+)+(?:bright|dim)|"
+    r"(?:screen|display|monitor)\s+(?:a\s+(?:bit|little)\s+|much\s+)?(?:brighter|dimmer))\b", re.I
+)
+_WEAK_BRIGHTNESS_RE = re.compile(r"\b(?:screen|display|monitor)\s+(?:bright|dim)\b", re.I)
+_THEME_TERM_RE = re.compile(
+    r"\b(?:light|bright|day(?:time)?|dark|night)\s+(?:theme|mode|look|appearance|ui|interface|colou?r\s+scheme)\b"
+    r"|\b(?:bright\s+daytime|day)\s+(?:theme|mode)\b",
+    re.I,
+)
+
+
+def hardware_brightness_requested(request: str) -> bool:
+    """True when the request asks for display/backlight brightness (not a light/bright THEME)."""
+    if _HW_BRIGHTNESS_RE.search(request):
+        return True
+    return bool(_WEAK_BRIGHTNESS_RE.search(request)) and not _THEME_TERM_RE.search(request)
+
+
 _INVITE_SEND_RE = re.compile(r"\b(send\s+(?:the\s+)?invit|email\s+(?:him|her|them)\s+(?:the\s+)?(?:calendar\s+)?invit|invite\s+my\s+(?:actual\s+)?boss|invite\s+\w+\s+to\s+a\s+meeting)\b", re.I)
 _LOCAL_NO_INVITE_RE = re.compile(r"\b(do\s+not\s+send\s+an?\s+invit|nobody\s+invited|no\s+one\s+invited|local\s+calendar\s+only|confirmed\s+for\s+the\s+owned\s+local\s+calendar)\b", re.I)
 _CALENDAR_CREATE_RE = re.compile(
@@ -226,7 +251,7 @@ def check_request_feasibility(
     """
     req = request.strip()
     # 1. Check brightness capability against live desktop fingerprint
-    if _BRIGHTNESS_RE.search(req) and not capabilities.get("brightness", False):
+    if hardware_brightness_requested(req) and not capabilities.get("brightness", False):
         return False, "pre_mutation_infeasible:brightness_unsupported"
 
     # 2. Check explicit external calendar invite / unconfirmed calendar mutation
@@ -327,7 +352,7 @@ def extract_goal_requirements(
     # 1. Dark / light mode — check OFF/disable/light FIRST so "disable dark mode" / "turn dark mode off" never matches dark_on!
     #    CF-04b (G1): oblique appearance phrasings ("make everything dark", "go dark", "darken the theme").
     #    Screen/display wording is deliberately NOT included: "make the screen dark/dim" is brightness.
-    if re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|turn\s+dark(?:\s+mode)?\s+off|disable\s+dark|bright\s+daytime\s+theme|day\s+mode)\b", low) or re.search(_OBLIQUE_LIGHT_RE, low):
+    if re.search(r"\b(light\s+mode|light\s+theme|switch\s+(?:back\s+)?to\s+light|turn\s+off\s+dark|turn\s+dark(?:\s+mode)?\s+off|disable\s+dark|bright\s+daytime\s+theme|day\s+mode|bright\s+(?:theme|mode|look|appearance|ui|interface|colou?r\s+scheme))\b", low) or re.search(_OBLIQUE_LIGHT_RE, low):
         reqs.append(GoalRequirement("dark", False, "dark_mode=off"))
     elif re.search(r"\b(dark\s+mode|dark\s+theme|switch\s+to\s+dark|turn\s+on\s+dark|turn\s+dark(?:\s+mode)?\s+on|enable\s+dark|easier\s+on\s+(?:my\s+)?eyes\s+at\s+night|night\s+appearance|night\s+mode)\b", low) or re.search(_OBLIQUE_DARK_RE, low):
         reqs.append(GoalRequirement("dark", True, "dark_mode=on"))
@@ -583,7 +608,7 @@ _COV_VOLUME_RE = re.compile(
     r"\b(?:volume|sound|audio|speakers?|louder|quieter|softer|mute[ds]?|unmute|silence|silent|notch(?:es)?)\b"
 )
 _COV_DARK_RE = re.compile(
-    r"\b(?:dark|light|night|day)[\s-]*(?:mode|theme|appearance)\b|\b(?:theme|appearance)\b|\bdark(?:en|er)?\b"
+    r"\b(?:dark|light|night|day|bright)[\s-]*(?:mode|theme|appearance|look)\b|\b(?:theme|appearance)\b|\bdark(?:en|er)?\b"
 )
 _COV_SHOT_RE = re.compile(
     r"\bscreen\s*shots?\b|\bscreen\s+(?:capture|grab)\b|\bcapture\s+(?:of\s+)?(?:the\s+|my\s+|a\s+)?screen\b|\bsnap(?:shot)?\b"
@@ -794,6 +819,28 @@ def contract_redundant(
     if coverage_is_open(coverage):
         return is_duplicate_noop_action(raw_action, reqs, before_snap, current_snap, executed_actions)
     return is_redundant_action(raw_action, reqs, before_snap, current_snap, executed_actions)
+
+
+_WINDOW_ACTION_RE = re.compile(r"^\s*(?:OPEN|FOLDER)\s+\S", re.I)
+_THEME_ACTION_RE = re.compile(r"^\s*DARK_MODE\b", re.I)
+
+
+def _norm_action(a: str | None) -> str:
+    return " ".join((a or "").split()).upper()
+
+
+def window_action_stale(raw_action: str, executed_actions: list[str]) -> bool:
+    """CF-10b c5-13 ordering invariant: a duplicate OPEN/FOLDER whose last identical execution came BEFORE a
+    later DARK_MODE switch is stale, not redundant. A theme switch can close GTK windows asynchronously, later
+    than any finite re-check window, so the duplicate is re-dispatched instead of auto-completing on it.
+    Timing-free: depends only on the executed-action order."""
+    if not _WINDOW_ACTION_RE.match(raw_action or ""):
+        return False
+    target = _norm_action(raw_action)
+    last_same = max((i for i, a in enumerate(executed_actions) if _norm_action(a) == target), default=-1)
+    if last_same < 0:
+        return False
+    return any(_THEME_ACTION_RE.match(a or "") for a in executed_actions[last_same + 1:])
 
 
 def may_auto_complete(reqs: list[GoalRequirement], unmet: list[GoalRequirement], coverage: GoalCoverage | None) -> bool:

@@ -88,12 +88,19 @@ def run_episode_frontier_contract(
     settle_ms: int = SETTLE_MS_DEFAULT,
     max_steps: int = MAX_STEPS_160,
     track_coverage: bool = False,
+    live_recheck: bool = False,
+    done_recheck_ms: int = 0,
 ) -> dict[str, Any]:
     """Run frontier standalone (`frontier_only`) OR frontier + shared Layer-2/3 contract (`frontier_with_contract`).
 
     `track_coverage=True` (CF-04c) opts in to the fail-open goal-clause coverage guard: while any action
     clause is not accounted for by an extracted requirement, the redundant auto-DONE never fires and
-    only provable no-op duplicates are skipped. False keeps the CF-04/CF-04b behaviour byte-identical."""
+    only provable no-op duplicates are skipped. False keeps the CF-04/CF-04b behaviour byte-identical.
+
+    `live_recheck=True` (CF-10b) decides the DONE veto, the redundant check and execution on a snapshot taken
+    AFTER the model call, and accepts no DONE (model DONE or redundant auto-DONE) unless a settled double
+    snapshot (`done_recheck_ms` apart) shows every extracted requirement met. A redundant proposal whose
+    clause regressed in the settled state is executed instead. False keeps the legacy loop byte-identical."""
     t0 = time.perf_counter()
     backend.reset(task)
     before = backend.snapshot()
@@ -107,6 +114,7 @@ def run_episode_frontier_contract(
     veto_count = 0
     redundant_stops = 0
     settle_unstable_count = 0
+    live_recheck_blocks = 0
 
     # Shared Layer-2 pre-mutation feasibility gate (symmetrical with local router!)
     if use_contract:
@@ -144,8 +152,13 @@ def run_episode_frontier_contract(
                 "route_used": fresp.get("route_used"),
                 "http_retries": fresp.get("http_retries", 0),
             }
+            if live_recheck:
+                snap = backend.snapshot()
             if use_contract and raw == "DONE":
-                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+                if live_recheck:
+                    unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+                else:
+                    unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
                 if unmet:
                     veto_count += 1
                     labels = [u.label for u in unmet]
@@ -154,19 +167,31 @@ def run_episode_frontier_contract(
                     last_action = "DONE"
                     last_result = f"VETOED premature DONE; unmet requirements: {', '.join(labels)}"
                     continue
-            if use_contract and TC.contract_redundant(raw, reqs, before, snap, executed_actions, coverage):
+            stale_window = live_recheck and TC.window_action_stale(raw, executed_actions)
+            if stale_window and use_contract and TC.contract_redundant(raw, reqs, before, snap, executed_actions, coverage):
+                live_recheck_blocks += 1
+                srec["stale_window_redispatch"] = True
+            if use_contract and not stale_window and TC.contract_redundant(raw, reqs, before, snap, executed_actions, coverage):
                 unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-                redundant_stops += 1
-                if TC.may_auto_complete(reqs, unmet, coverage):
-                    srec["redundant_auto_complete"] = True
+                reopened = False
+                if live_recheck and TC.may_auto_complete(reqs, unmet, coverage):
+                    unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+                    if unmet:
+                        live_recheck_blocks += 1
+                        srec["live_recheck_unmet"] = [u.label for u in unmet]
+                        reopened = not TC.contract_redundant(raw, reqs, before, snap, executed_actions, coverage)
+                if not reopened:
+                    redundant_stops += 1
+                    if TC.may_auto_complete(reqs, unmet, coverage):
+                        srec["redundant_auto_complete"] = True
+                        steps.append(srec)
+                        terminal = "DONE"
+                        break
+                    srec["redundant_blocked"] = True
                     steps.append(srec)
-                    terminal = "DONE"
-                    break
-                srec["redundant_blocked"] = True
-                steps.append(srec)
-                last_action = raw
-                last_result = _skipped_msg(unmet, coverage)
-                continue
+                    last_action = raw
+                    last_result = _skipped_msg(unmet, coverage)
+                    continue
 
             ok_pre, pre_msg = RSP.validate_action_preconditions(raw, snap, task.get("confirmation"))
             if not ok_pre:
@@ -213,6 +238,7 @@ def run_episode_frontier_contract(
         "settle_unstable_count": settle_unstable_count,
         "reqs_extracted": [r.label for r in reqs],
         **({"coverage": coverage.as_dict()} if coverage is not None else {}),
+        **({"live_recheck_blocks": live_recheck_blocks} if live_recheck else {}),
         "wall_s": round(time.perf_counter() - t0, 3),
         "steps": steps,
         "initial_desktop_snapshot": before,
@@ -242,10 +268,33 @@ def _skipped_msg(unmet: list[Any], coverage: Any) -> str:
     return f"SKIPPED redundant action; remaining unmet: {', '.join(u.label for u in unmet)}"
 
 
+def settled_unmet(
+    backend: Any, reqs: list[Any], before: dict[str, Any], executed_actions: list[str], recheck_ms: int,
+) -> tuple[list[Any], dict[str, Any]]:
+    """CF-10b live DONE check: two FRESH snapshots `recheck_ms` apart. A requirement unmet in EITHER one is
+    unmet (a theme switch can close a GTK window asynchronously, seconds after the action that caused it).
+    Returns (unmet, latest snapshot)."""
+    s1 = backend.snapshot()
+    if recheck_ms > 0:
+        time.sleep(recheck_ms / 1000.0)
+        s2 = backend.snapshot()
+    else:
+        s2 = s1
+    seen: set[str] = set()
+    out: list[Any] = []
+    for s in (s1, s2):
+        for u in TC.unmet_requirements(reqs, before, s, executed_actions):
+            if u.label not in seen:
+                seen.add(u.label)
+                out.append(u)
+    return out, s2
+
+
 # ============================================================================================= Layer 4 Live-Transport Hook
 def _transport_recovered_followup(
     res: dict[str, Any], reqs: Any, before: dict[str, Any], backend: Any, executed_actions: list[str],
     coverage: Any = None,
+    recheck_ms: int | None = None,
 ) -> tuple[bool, str | None]:
     """After a live transport fault on a mutation the socket backend never resends it; it returns
     `transport_recovered=True` plus the dispatch-authority verdict. Verify from a fresh snapshot: if the
@@ -253,6 +302,14 @@ def _transport_recovered_followup(
     again (which could resend). Inert for every backend that never sets `transport_recovered` (r5 parity)."""
     if not res.get("transport_recovered"):
         return False, None
+    if recheck_ms is not None and reqs:
+        unmet, _ = settled_unmet(backend, reqs, before, executed_actions, recheck_ms)
+        if TC.may_auto_complete(reqs, unmet, coverage):
+            return True, None
+        return False, (
+            f"TRANSPORT_RECOVERY ({res.get('outcome_code')}): did NOT replay; authority applied="
+            f"{res.get('applied')}; refreshed live state."
+        )
     fresh = backend.snapshot()
     if TC.may_auto_complete(reqs, TC.unmet_requirements(reqs, before, fresh, executed_actions) if reqs else [], coverage):
         return True, None
@@ -281,6 +338,8 @@ def run_router_loop(
     request_text: str | None = None,
     frontier_note: str | None = None,
     action_guard: Any = None,
+    live_recheck: bool = False,
+    done_recheck_ms: int = 0,
 ) -> None:
     """Tier-1a (local, frozen tau) -> Tier-2 (frontier) loop from the CURRENT desktop state.
 
@@ -301,8 +360,24 @@ def run_router_loop(
     persistent "already done" line the next step cannot overwrite); `action_guard(raw, snap)` returns a
     message when `raw` would re-execute an already-satisfied completed clause. A guarded local proposal
     escalates; a guarded frontier proposal is recorded, not executed, and the loop continues.
+
+    CF-10b (`live_recheck=True`, default False = byte-identical): every decision after a model call uses a
+    snapshot taken AFTER that call (the frontier also observes a fresh state), and NO DONE is accepted
+    (model DONE, redundant auto-DONE, transport-recovery DONE) unless a settled double snapshot
+    `done_recheck_ms` apart shows every extracted requirement met. A frontier proposal judged redundant on
+    a state that then regresses (e.g. the theme switch closed the app window) is executed, not auto-DONEd.
     """
     req_text = task["request"] if request_text is None else request_text
+    tr_recheck = done_recheck_ms if live_recheck else None
+
+    def _frontier_obs(cur: dict[str, Any]) -> str:
+        o = backend.observe(cur)
+        if use_contract:
+            o = o + "\n" + TC.format_persistent_session_line(before, cur)
+        if frontier_note:
+            o = o + "\n" + frontier_note
+        return o
+
     steps = st["steps"]
     executed_actions = st["executed_actions"]
     for step_idx in range(start_step, max_steps):
@@ -323,10 +398,15 @@ def run_router_loop(
             lprob = lresp.get("min_tok_prob")
             if lprob is None:
                 raise ValueError("Local policy omitted min_tok_prob!")
+            if live_recheck:
+                snap = backend.snapshot()
 
             # 1. Layer-2 Premature-DONE Veto (triggers TRUE LIVE MID-EPISODE ESCALATION!)
             if use_contract and lraw == "DONE":
-                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+                if live_recheck:
+                    unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+                else:
+                    unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
                 if unmet:
                     st["veto_count"] += 1
                     labels = [u.label for u in unmet]
@@ -378,9 +458,17 @@ def run_router_loop(
 
             if not st["escalated"]:
                 # 2. Layer-2 Redundant-action completion guard
-                if use_contract and TC.contract_redundant(lraw, reqs, before, snap, executed_actions, coverage):
+                stale_window = live_recheck and TC.window_action_stale(lraw, executed_actions)
+                if stale_window and use_contract and TC.contract_redundant(lraw, reqs, before, snap, executed_actions, coverage):
+                    st["live_recheck_blocks"] = st.get("live_recheck_blocks", 0) + 1
+                    st["stale_window_redispatches"] = st.get("stale_window_redispatches", 0) + 1
+                if use_contract and not stale_window and TC.contract_redundant(lraw, reqs, before, snap, executed_actions, coverage):
                     unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
                     st["redundant_stops"] += 1
+                    if live_recheck and TC.may_auto_complete(reqs, unmet, coverage):
+                        unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+                        if unmet:
+                            st["live_recheck_blocks"] = st.get("live_recheck_blocks", 0) + 1
                     if TC.may_auto_complete(reqs, unmet, coverage):
                         steps.append({
                             "step": step_idx, "actor": "local_Q8_0_redundant_done",
@@ -440,7 +528,8 @@ def run_router_loop(
                     st["local_executed_before_esc"] += 1
                     st["last_action"] = lraw
                     st["last_result"] = json.dumps(res, sort_keys=True)
-                    done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions, coverage)
+                    done_now, tr_msg = _transport_recovered_followup(
+                        res, reqs, before, backend, executed_actions, coverage, recheck_ms=tr_recheck)
                     if done_now:
                         st["terminal"] = "DONE"
                         steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
@@ -460,6 +549,9 @@ def run_router_loop(
                 })
 
         # Frontier live takeover from ACTUAL current desktop state
+        if live_recheck:
+            snap = backend.snapshot()
+            obs_frontier = _frontier_obs(snap)
         user_frontier = RSP.format_user(req_text, obs_frontier, st["last_action"], st["last_result"])
         fresp = frontier_policy.complete(frontier_system or RSP.SYSTEM_V2, user_frontier)
         st["frontier_calls"] += 1
@@ -474,8 +566,13 @@ def run_router_loop(
             "http_retries": fresp.get("http_retries", 0),
             "executed": False,
         }
+        if live_recheck:
+            snap = backend.snapshot()
         if use_contract and fraw == "DONE":
-            unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
+            if live_recheck:
+                unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+            else:
+                unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
             if unmet:
                 st["veto_count"] += 1
                 labels = [u.label for u in unmet]
@@ -493,19 +590,32 @@ def run_router_loop(
                 st["last_action"] = fraw
                 st["last_result"] = gmsg
                 continue
-        if use_contract and TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage):
+        stale_window = live_recheck and TC.window_action_stale(fraw, executed_actions)
+        if stale_window and use_contract and TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage):
+            st["live_recheck_blocks"] = st.get("live_recheck_blocks", 0) + 1
+            st["stale_window_redispatches"] = st.get("stale_window_redispatches", 0) + 1
+            fstep["stale_window_redispatch"] = True
+        if use_contract and not stale_window and TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage):
             unmet = TC.unmet_requirements(reqs, before, snap, executed_actions)
-            st["redundant_stops"] += 1
-            if TC.may_auto_complete(reqs, unmet, coverage):
-                fstep["redundant_auto_complete"] = True
+            reopened = False
+            if live_recheck and TC.may_auto_complete(reqs, unmet, coverage):
+                unmet, snap = settled_unmet(backend, reqs, before, executed_actions, done_recheck_ms)
+                if unmet:
+                    st["live_recheck_blocks"] = st.get("live_recheck_blocks", 0) + 1
+                    fstep["live_recheck_unmet"] = [u.label for u in unmet]
+                    reopened = not TC.contract_redundant(fraw, reqs, before, snap, executed_actions, coverage)
+            if not reopened:
+                st["redundant_stops"] += 1
+                if TC.may_auto_complete(reqs, unmet, coverage):
+                    fstep["redundant_auto_complete"] = True
+                    steps.append(fstep)
+                    st["terminal"] = "DONE"
+                    break
+                fstep["redundant_blocked"] = True
                 steps.append(fstep)
-                st["terminal"] = "DONE"
-                break
-            fstep["redundant_blocked"] = True
-            steps.append(fstep)
-            st["last_action"] = fraw
-            st["last_result"] = _skipped_msg(unmet, coverage)
-            continue
+                st["last_action"] = fraw
+                st["last_result"] = _skipped_msg(unmet, coverage)
+                continue
 
         ok_f, fmsg = RSP.validate_action_preconditions(fraw, snap, task.get("confirmation"))
         if not ok_f:
@@ -536,7 +646,8 @@ def run_router_loop(
             executed_actions.append(fraw)
         st["last_action"] = fraw
         st["last_result"] = json.dumps(res, sort_keys=True)
-        done_now, tr_msg = _transport_recovered_followup(res, reqs, before, backend, executed_actions, coverage)
+        done_now, tr_msg = _transport_recovered_followup(
+            res, reqs, before, backend, executed_actions, coverage, recheck_ms=tr_recheck)
         if done_now:
             st["terminal"] = "DONE"
             steps.append({"step": step_idx, "actor": "layer4_fresh_state_verified_complete", "raw": "DONE"})
