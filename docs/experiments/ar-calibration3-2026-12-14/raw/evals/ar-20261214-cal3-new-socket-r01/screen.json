@@ -1,0 +1,65 @@
+{
+ "ci95": [
+  -0.022441070871352692,
+  0.0006531484559586613
+ ],
+ "delta": -0.010564838823450114,
+ "eval_id": "ar-20261214-cal3-new-socket-r01",
+ "failed_gate": "G2",
+ "gates": [
+  {
+   "gate": "G0",
+   "pass": true,
+   "reasons": []
+  },
+  {
+   "gate": "G1",
+   "pass": true,
+   "reasons": []
+  },
+  {
+   "gate": "G2",
+   "pass": false,
+   "reasons": [
+    "new_file:gtk:/tmp/dbus-ArSettleWatch",
+    "new_socket:gtk:8>7"
+   ]
+  }
+ ],
+ "mechanism_span_ms": {
+  "candidate_median": 51.617018,
+  "champion_median": 50.655182,
+  "pairs": 19
+ },
+ "median_diff_ms": -0.060815,
+ "median_ms": {
+  "candidate": 296.199169,
+  "champion": 296.2845915
+ },
+ "metric": "T_act",
+ "n_pairs": 24,
+ "pairs_trace_on_off": [
+  19,
+  5
+ ],
+ "rank_rule": "G0-G4 pass and delta(T_act) <= -0.01980 and ci95_hi < 0",
+ "ranks": false,
+ "schema": "ar.calibration_screen.v2",
+ "seed": 20280225,
+ "sigma_ln": 0.03013485083104768,
+ "tau": 0.02,
+ "verdict": "REJECT",
+ "whole_task": {
+  "ci95": [
+   -0.0106787368300646,
+   0.0021423093386716717
+  ],
+  "delta": -0.004269064900706972,
+  "median_T_ms": {
+   "candidate": 592.4801005,
+   "champion": 592.872026
+  },
+  "n_pairs": 24,
+  "sigma_ln": 0.016784703252946846
+ }
+}

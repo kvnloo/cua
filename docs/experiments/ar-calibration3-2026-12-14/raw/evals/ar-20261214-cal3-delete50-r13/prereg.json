@@ -1,0 +1,104 @@
+{
+ "candidate": {
+  "binary_label": "cua-driver-ar-calib3-delete50-edddf26fa",
+  "binary_sha256": "875b49ac7978e59b2c43bd0f1d30384ec0482270ce5c2ef86a25a68d85a622d7",
+  "commit": "edddf26fa80311a08fcb982d0e2d0ef0cd7d8a07"
+ },
+ "champion": {
+  "binary_label": "cua-driver-ar-base-457bc65d4",
+  "binary_sha256": "d4eec638b2d370b19e4149239e7f8c04605b215d41317c97ef121c01bf624080",
+  "commit": "457bc65d45b2a87ac080b281ea777f8914002c29"
+ },
+ "created_utc": "2026-12-15T21:57:41Z",
+ "design": {
+  "alpha_one_sided": 0.01,
+  "block_max_minutes": 10,
+  "fresh_driver_per_trial": true,
+  "metric": "T_act",
+  "n_pairs": 35,
+  "order": "AB/BA alternating",
+  "p_test": {
+   "min_resamples": 20000,
+   "name": "paired_sign_flip_mc",
+   "resamples_per_inverse_alpha": 20
+  },
+  "power": 0.8,
+  "psi_hz": 10,
+  "sandbox": "harness/ar/sandbox/sandbox-driver.sh",
+  "seed": 20264346,
+  "session_trials": 48,
+  "sigma_ln": 0.036802052045731934,
+  "trace_off_fraction": 0.2
+ },
+ "eval_id": "ar-20261214-cal3-delete50-r13",
+ "fdr": {
+  "alpha": 0.05,
+  "gamma_constant": 0.0722,
+  "procedure": "LORD++",
+  "w0": 0.025,
+  "w0_rationale": "W0 = alpha/2 = 0.025, the usual LORD++ choice. For ~30 tests a night with no rejection the levels run 1.25e-3 (t=1), 2.3e-4 (t=3), 9.1e-5 (t=10), 3.2e-5 (t=30) and spend 0.0037 of the 0.025 wealth, so a night never exhausts it. A larger W0 (up to alpha) raises those levels at most 2x but shrinks the first rejection's reward (alpha - W0); after any rejection the later levels are nearly W0-independent (alpha_30 ~6.5e-5 for W0 in 0.01..0.049). G5's sign-flip p resolves alpha_i/20 at every level, so W0 decides only marginal effects: at n=37 and the loaded-host T_act sigma 0.0376, 80% power needs ~2.4% at t=1 and ~3.0% at t=30."
+ },
+ "frozen": {
+  "allowlist_sha256": "2ee00e0893f0cf7ca38a28f1f11087fe29c6e482c48f32a6d01320d9adbf529f",
+  "harness_commit": "af3e1ebf63f51535ae26b4d2e2af876bac5c1a19",
+  "manifest_sha256": "a163841c21a5b46ae92e15821eb453a8184784daf8ad52d2734bc29fa5628fa0",
+  "scanner_rules_sha256": "e94a14c9cfcb108f715b5ec548dcf77ec89ac7099ff55102cc7c3ada380802dd"
+ },
+ "g1_required_suites": [
+  "cua-driver-core --lib",
+  "platform-linux --lib"
+ ],
+ "gates": [
+  "G0",
+  "G1",
+  "G2",
+  "G3",
+  "G4",
+  "G5",
+  "G6",
+  "G7",
+  "G8",
+  "GS"
+ ],
+ "guardrail": {
+  "metric": "T",
+  "rule": "G6: whole-task mean paired ln ratio <= ln(1 + tau)",
+  "tau": 0.02
+ },
+ "invariants": {
+  "expected_path": null,
+  "expected_route": "accessibility"
+ },
+ "mechanism": {
+  "end_mark": "atspi_action/post_sleep_done",
+  "min_share": 0.7,
+  "start_mark": "atspi_action/do_action_replied",
+  "trace_off_rule": "delta_off_within_ci95_on_widened_by_ln1p_tau"
+ },
+ "n01_reference": "cited, not duplicated: N-01R (RFC loop, local exp/n-01r-native-wait-ab-20261002 at 3bb4a7fc7) rules the 50 ms post-DoAction sleep DELETED on GTK3 AT-SPI background delivery",
+ "request": {
+  "branch": "ar/calib2/delete50",
+  "hypothesis": "Calibration known answer (KEEP): removing the fixed 50 ms post-DoAction sleep in perform_action_ref shortens the GTK3 checkbox click by about 50 ms inside atspi_action.",
+  "request_sha256": "fe750a4ee22dd2dc1328adea9492183676ddb6fae1b7c322b9a0217351cd63c4",
+  "submitted_utc": "2026-12-15T20:16:38Z"
+ },
+ "schema": "ar.prereg.v1",
+ "segment": "segment-1",
+ "soak": {
+  "min_trials": 300
+ },
+ "spot_checks": [
+  "spot_gtk3_text",
+  "spot_browser_fill_submit"
+ ],
+ "spot_min_pairs": 10,
+ "task": "gtk3_checkbox_toggle",
+ "tau": {
+  "aa_pairs": 48,
+  "aa_rows_sha256": "aa8fa099026d1b9ce39351b053c0226af56ad3eb8bba7668bc7deaa97a215ab7",
+  "batch": 48,
+  "floor": 0.02,
+  "q975_abs_delta_aa_ln": 0.012016369127830384,
+  "value": 0.02
+ }
+}

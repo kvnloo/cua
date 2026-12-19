@@ -1,0 +1,28 @@
+[session] DISPLAY=:99 openbox=193667 picom=193668 dbus=unix:path=/tmp/dbus-lwD7IBbBBN,guid=f883ee37ba6c86de8a60e3a86b21b634
+Traceback (most recent call last):
+  File "<lanes>/ar-harness/harness/ar/runner/session.py", line 255, in <module>
+    main()
+  File "<lanes>/ar-harness/harness/ar/runner/session.py", line 251, in main
+    sys.exit(asyncio.run(main_async(args)))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 194, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/asyncio/base_events.py", line 687, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "<lanes>/ar-harness/harness/ar/runner/session.py", line 217, in main_async
+    row = await run_trial(spec, ctx)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<lanes>/ar-harness/harness/ar/runner/caller.py", line 337, in run_trial
+    return await run_browser_trial(spec, ctx)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<lanes>/ar-harness/harness/ar/runner/caller.py", line 176, in run_browser_trial
+    home.mkdir(parents=True, exist_ok=False)
+  File "/usr/lib/python3.12/pathlib.py", line 1313, in mkdir
+    os.mkdir(self, mode)
+FileExistsError: [Errno 17] File exists: '<home>/calib3/evals/ar-20261214-cal3-delete50-r12/confirm/work/s002/t00108/home'
+[session] exit rc=1 run_dir=/tmp/x11-session.u3Eauz

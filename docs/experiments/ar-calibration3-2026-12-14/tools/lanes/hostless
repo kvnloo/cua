@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# hostless <cmd...>: run <cmd> with no handle on any host display, session bus or compositor
+# (calibration-3 lanes kit for a dedicated Ubuntu 24.04 VM). The harness refuses to run without
+# CUA_HOSTLESS=1; GUI work then happens only inside a private cua-x11-session.sh session.
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS SWAYSOCK I3SOCK
+for v in $(compgen -e); do
+  case "$v" in HYPRLAND_*|WAYLAND_*) unset "$v" ;; esac
+done
+export CUA_HOSTLESS=1
+exec "$@"
